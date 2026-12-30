@@ -1,0 +1,50 @@
+name: Build Convx iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios-ipa.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release archive
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Convx.xcodeproj \
+            -scheme Convx \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/Convx.xcarchive \
+            archive \
+            CODE_SIGN_ALLOWED=NO \
+            CODE_SIGN_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Convx.xcarchive/Products/Applications/Convx.app build/Payload/
+          cd build && zip -r Convx-iOS.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Convx-iOS-IPA
+          path: ios/build/Convx-iOS.ipa
+          retention-days: 30
