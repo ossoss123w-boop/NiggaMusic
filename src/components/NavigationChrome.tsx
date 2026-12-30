@@ -87,9 +87,13 @@ export const Sidebar: React.FC = () => {
             }}
             className="flex items-center gap-2.5 text-left min-w-0"
           >
-            <img src="/assets/convx_LOGO.svg" alt="Convx" className="w-6 h-6 shrink-0 dark:invert-0 invert" />
+            <img
+              src="/assets/aistudio/brand-mark_196433a4.png"
+              alt="NGAF"
+              className="w-8 h-5 object-contain shrink-0"
+            />
             <span className="font-display-convx text-xl font-semibold tracking-tight text-neutral-900 dark:text-white whitespace-nowrap">
-              CONVX
+              NGAF
             </span>
           </button>
         )}
@@ -219,7 +223,7 @@ export const Sidebar: React.FC = () => {
           }`}
         >
           <SlidersHorizontal className="w-5 h-5 shrink-0" />
-          {!sidebarCollapsed && <span>Convx Equalizer</span>}
+          {!sidebarCollapsed && <span>NGAF Equalizer</span>}
         </button>
 
         <button
@@ -489,7 +493,7 @@ export const MobileTopBar: React.FC = () => {
   const { activeTab, setActiveTab, setDetailRoute, setEqModalOpen } = useMusic();
 
   const titles: Record<NavTab, string> = {
-    home: 'CONVX',
+    home: 'NGAF',
     explore: 'Explore',
     library: 'Library',
     radio: 'Radio',
@@ -510,7 +514,11 @@ export const MobileTopBar: React.FC = () => {
         }}
         className="flex items-center gap-2 min-h-[44px]"
       >
-        <img src="/assets/convx_LOGO.svg" alt="Convx" className="w-5 h-5 dark:invert-0 invert" />
+        <img
+          src="/assets/aistudio/brand-mark_196433a4.png"
+          alt="NGAF"
+          className="w-8 h-5 object-contain shrink-0"
+        />
         <span className="font-display-convx text-lg font-semibold tracking-tight">{titles[activeTab]}</span>
       </button>
 

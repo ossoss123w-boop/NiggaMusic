@@ -521,7 +521,7 @@ export interface RadioStation {
 export const RADIO_STATIONS: RadioStation[] = [
   {
     id: 'rad-nocturne',
-    title: 'Convx Nocturne Radio',
+    title: 'NGAF Nocturne Radio',
     subtitle: 'Late-night R&B, downtempo & analog synths',
     artworkUrl: artVelvetNocturne,
     seedSongIds: ['song-5', 'song-6', 'song-9', 'song-1'],

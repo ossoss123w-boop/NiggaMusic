@@ -416,7 +416,7 @@ export const LibraryScreen: React.FC = () => {
               <div>
                 <p className="text-sm font-medium">Play MP3, FLAC, WAV, M4A, or OGG files directly</p>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                  Local files are routed through Convx&apos;s 10-band equalizer and spatial audio engine without leaving your browser.
+                  Local files are routed through NGAF&apos;s 10-band equalizer and spatial audio engine without leaving your browser.
                 </p>
               </div>
               <button

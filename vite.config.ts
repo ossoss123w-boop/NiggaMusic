@@ -11,15 +11,16 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: [
         'apple-touch-icon.png',
+        'favicon.png',
         'pwa-192x192.png',
         'pwa-512x512.png',
         'pwa-maskable-512x512.png',
-        'assets/convx_LOGO.svg',
+        'assets/aistudio/brand-mark_196433a4.png',
       ],
       manifest: {
         id: '/',
-        name: 'Convx Music',
-        short_name: 'Convx',
+        name: 'NGAF',
+        short_name: 'NGAF',
         description:
           'Streaming music player powered by YouTube Music catalog, dual-deck background playback, synced lyrics, and 10-band EQ.',
         theme_color: '#09090B',
@@ -112,5 +113,6 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     hmr: false,
+    allowedHosts: true,
   },
 });

@@ -350,7 +350,7 @@ export const HomeScreen: React.FC = () => {
             <div className="rounded-3xl bg-gradient-to-r from-neutral-900 via-[#1f1322] to-[#2b1019] text-white p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border border-white/10">
               <div>
                 <p className="text-xs font-medium text-white/70 mb-1">2025 Year in Music</p>
-                <h3 className="text-xl sm:text-2xl font-bold tracking-tight">Your Convx Wrapped is ready</h3>
+                <h3 className="text-xl sm:text-2xl font-bold tracking-tight">Your NGAF Wrapped is ready</h3>
                 <p className="text-sm text-white/75 mt-1">
                   Explore your top artists, most-played albums, and listening minutes.
                 </p>

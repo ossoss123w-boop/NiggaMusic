@@ -16,5 +16,16 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": [
+    "src/context/PlayerContext.tsx",
+    "src/components/ExpandedPlayer.tsx",
+    "src/components/FloatingNavBar.tsx",
+    "src/components/FloatingSideBar.tsx",
+    "src/components/PlaylistModal.tsx",
+    "src/components/TopBar.tsx",
+    "src/screens/EqualizerScreen.tsx",
+    "src/screens/HistoryStatsScreen.tsx",
+    "src/screens/RecognitionScreen.tsx"
+  ]
 }

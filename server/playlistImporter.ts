@@ -1,6 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import { getYt, getYtmAlbum, getYtmPlaylist, upgradeThumb, YtmTrack } from './musicProvider.ts';
+import { getYt, getYtmAlbum, getYtmPlaylist, upgradeThumb, type YtmTrack } from './musicProvider.ts';
 
 export interface RawImportedTrack {
   index: number;

@@ -180,7 +180,7 @@ export interface ParametricEQBand {
 export interface EQProfile {
   id: string;
   name: string;
-  category: 'Convx' | 'Dolby Atmos' | 'Dirac Audio' | 'Acoustic' | 'Custom';
+  category: 'NGAF' | 'Dolby Atmos' | 'Dirac Audio' | 'Acoustic' | 'Custom';
   preamp: number; // dB
   bands: ParametricEQBand[];
 }

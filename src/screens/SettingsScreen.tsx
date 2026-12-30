@@ -27,7 +27,7 @@ import {
 } from '../types/music';
 
 const ACCENT_PRESETS = [
-  { name: 'Convx Red', hex: '#FA2D48' },
+  { name: 'NGAF Red', hex: '#FA2D48' },
   { name: 'System Blue', hex: '#0A84FF' },
   { name: 'Indigo', hex: '#5E5CE6' },
   { name: 'Teal', hex: '#30B0C7' },
@@ -60,7 +60,7 @@ export const SettingsScreen: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `convx-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ngaf-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -284,7 +284,7 @@ export const SettingsScreen: React.FC = () => {
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div>
                 <p className="text-sm font-medium">Display font (Chillax)</p>
-                <p className="text-xs text-neutral-400">Use Chillax for the CONVX wordmark and artist titles</p>
+                <p className="text-xs text-neutral-400">Use Chillax for the NGAF wordmark and artist titles</p>
               </div>
               <input
                 type="checkbox"
@@ -604,7 +604,7 @@ export const SettingsScreen: React.FC = () => {
                 onChange={(e) => updateSettings({ lyricsAnimationStyle: e.target.value as LyricsAnimationStyle })}
                 className="h-9 px-3 rounded-xl glass-btn bg-neutral-900/80 text-xs font-medium"
               >
-                <option value="convx-fluid" className="bg-neutral-900">Convx (Fluid)</option>
+                <option value="convx-fluid" className="bg-neutral-900">NGAF (Fluid)</option>
                 <option value="apple-music" className="bg-neutral-900">Apple Music</option>
                 <option value="karaoke" className="bg-neutral-900">Karaoke</option>
                 <option value="glow" className="bg-neutral-900">Glow</option>

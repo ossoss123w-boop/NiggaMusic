@@ -268,7 +268,7 @@ export const NowPlayingSheet: React.FC = () => {
           <Disc3 className="w-9 h-9 mb-2.5 opacity-55" />
           <p className="text-sm font-semibold">No hay letras sincronizadas para esta canción</p>
           <p className="text-xs text-white/50 mt-1">
-            El audio sigue reproduciéndose en segundo plano con el motor Convx.
+            El audio sigue reproduciéndose en segundo plano con el motor NGAF.
           </p>
         </div>
       );
@@ -619,8 +619,8 @@ export const NowPlayingSheet: React.FC = () => {
                   {videoLoading
                     ? 'Buscando video…'
                     : resolvedVideo?.isMusicVideo
-                      ? 'Video oficial · Audio Convx'
-                      : 'Visual de canción · Audio Convx'}
+                      ? 'Video oficial · Audio NGAF'
+                      : 'Visual de canción · Audio NGAF'}
                 </span>
               </div>
 

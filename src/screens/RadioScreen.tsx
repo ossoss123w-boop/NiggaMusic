@@ -169,7 +169,7 @@ export const RadioScreen: React.FC = () => {
                   onClick={() =>
                     createPlaylist(
                       vibe.trim() ? `${vibe.trim()} DJ Set` : 'Auto-DJ Set',
-                      'Built with Convx DJ Planner',
+                      'Built with NGAF DJ Planner',
                       generatedSet.map((s) => s.id),
                     )
                   }

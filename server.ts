@@ -18,7 +18,7 @@ import { resolveMusicVideo } from './server/videoResolver.ts';
 import {
   extractPlaylistFromUrl,
   matchRawTracksBatch,
-  RawImportedTrack,
+  type RawImportedTrack,
 } from './server/playlistImporter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,6 +30,27 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Range, Accept-Ranges, Content-Length, X-Convx-Provider, X-Convx-Preview',
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   // Health check
   app.get('/api/health', (_req, res) => {
@@ -331,7 +352,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Convx Music server listening on http://0.0.0.0:${PORT}`);
+    console.log(`NGAF server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

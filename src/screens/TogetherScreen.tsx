@@ -74,7 +74,7 @@ export const TogetherScreen: React.FC = () => {
             <div>
               <h2 className="text-lg font-bold">Join Existing Room</h2>
               <p className="text-xs text-neutral-500 mt-0.5">
-                Open another tab of Convx Music and enter the 6-character code to sync playback
+                Open another tab of NGAF and enter the 6-character code to sync playback
               </p>
 
               <div className="mt-5">

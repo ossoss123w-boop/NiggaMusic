@@ -1,4 +1,5 @@
 import { EQProfile, Song, SynthPatch } from '../types/music';
+import { apiUrl } from '../lib/api-url';
 import { EQ_FREQUENCIES } from '../utils/eqPresets';
 import { midiToFreq } from '../utils/format';
 
@@ -32,7 +33,7 @@ export function buildSongStreamUrl(song: Song): string | null {
       artist: song.artist,
       duration: String(Math.max(0, Math.round(song.durationSec || 0))),
     });
-    return `/api/music/stream?${params.toString()}`;
+    return apiUrl(`/api/music/stream?${params.toString()}`);
   }
   return null;
 }
@@ -72,6 +73,9 @@ export class ConvxAudioEngine {
   private activePipeline: 'hw' | 'dsp' = 'hw';
   private preloadedSong: Song | null = null;
   private preloadedUrl: string | null = null;
+  private preloadedBlobs = new Map<string, string>();
+  private prefetchController: AbortController | null = null;
+  private activeBlobInUse: string | null = null;
   private crossfadeInProgress = false;
   private crossfadeDurationSec = 0;
 
@@ -159,8 +163,25 @@ export class ConvxAudioEngine {
     el.addEventListener('error', () => {
       if (!this.isActiveElement(pipeline, slot)) return;
       this.setBuffering(false);
-      // Only raise error if we genuinely had a stream URL active
-      if (this.isPlaying && this.currentSong && buildSongStreamUrl(this.currentSong)) {
+      const declaredUrl = el.getAttribute('data-convx-url') || '';
+      const activeStreamUrl = this.currentSong ? buildSongStreamUrl(this.currentSong) : null;
+      if (!declaredUrl || !activeStreamUrl || declaredUrl !== activeStreamUrl) return;
+
+      // If an in-RAM blob URL failed, fall back once to the direct stream URL
+      if (el.src.startsWith('blob:') && !declaredUrl.startsWith('blob:')) {
+        this.preloadedBlobs.delete(declaredUrl);
+        this.activeBlobInUse = null;
+        el.src = declaredUrl;
+        el.play().catch(() => {
+          if (this.isPlaying && this.currentSong) {
+            this.onError?.(`Could not stream "${this.currentSong.title}". Skipping to next track…`);
+            this.handleDeckFinished();
+          }
+        });
+        return;
+      }
+
+      if (this.isPlaying && this.currentSong) {
         this.onError?.(`Could not stream "${this.currentSong.title}". Skipping to next track…`);
         this.handleDeckFinished();
       }
@@ -225,8 +246,18 @@ export class ConvxAudioEngine {
       this.ctx.resume().catch(() => {});
     }
     const activeEl = this.getActiveAudioElement();
-    if (activeEl && activeEl.src && activeEl.paused && !activeEl.ended) {
-      activeEl.play().catch(() => {});
+    if (activeEl && activeEl.src) {
+      if (activeEl.ended) {
+        this.handleDeckFinished();
+        return;
+      }
+      if (activeEl.paused) {
+        activeEl.play().catch(() => {});
+      } else {
+        this.positionSec = activeEl.currentTime || this.positionSec;
+        const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : undefined;
+        this.onTimeUpdate?.(this.positionSec, dur);
+      }
     }
   };
 
@@ -284,7 +315,7 @@ export class ConvxAudioEngine {
       ms.metadata = new MediaMetadata({
         title: song.title,
         artist: song.artist,
-        album: song.album || 'Convx Music',
+        album: song.album || 'NGAF',
         artwork: [
           { src: artHref, sizes: '192x192', type: 'image/jpeg' },
           { src: artHref, sizes: '512x512', type: 'image/jpeg' },
@@ -484,11 +515,13 @@ export class ConvxAudioEngine {
   }
 
   /**
-   * Preloads the next song onto the standby <audio> deck so background transitions
-   * happen synchronously with zero network latency even when screen is off or tab is hidden.
+   * Preloads the next song into RAM as a Blob URL (and standby <audio> deck on desktop)
+   * so background track transitions on mobile succeed with zero network wait even when screen is locked.
    */
   public preloadNext(nextSong: Song | null): void {
     if (!nextSong) {
+      this.prefetchController?.abort();
+      this.prefetchController = null;
       this.preloadedSong = null;
       this.preloadedUrl = null;
       return;
@@ -506,14 +539,92 @@ export class ConvxAudioEngine {
     this.preloadedSong = nextSong;
     this.preloadedUrl = url;
 
-    const standby = this.getStandbyAudioElement();
-    if (standby.getAttribute('data-convx-url') !== url) {
-      standby.pause();
-      standby.setAttribute('data-convx-url', url);
-      standby.src = url;
-      standby.preload = 'auto';
-      standby.volume = 0;
-      standby.load();
+    // Pre-fetch remote stream into RAM Blob URL while current track keeps app/network awake
+    if (!url.startsWith('blob:') && !url.startsWith('data:') && !this.preloadedBlobs.has(url)) {
+      this.prefetchController?.abort();
+      const ctrl = new AbortController();
+      this.prefetchController = ctrl;
+      void this.prefetchStreamToBlob(nextSong, url, ctrl.signal);
+    }
+
+    // On desktop / non-backgroundSafe mode, also warm the standby <audio> deck for instant crossfade
+    if (!this.dsp.backgroundSafeAudio) {
+      const standby = this.getStandbyAudioElement();
+      const cachedBlob = this.preloadedBlobs.get(url);
+      const deckSrc = cachedBlob || url;
+      if (standby.getAttribute('data-convx-url') !== url) {
+        standby.pause();
+        standby.setAttribute('data-convx-url', url);
+        standby.src = deckSrc;
+        standby.preload = 'auto';
+        standby.volume = 0;
+        standby.load();
+      }
+    }
+  }
+
+  private async prefetchStreamToBlob(song: Song, streamUrl: string, signal: AbortSignal): Promise<void> {
+    try {
+      if (song.videoId) {
+        await fetch(apiUrl('/api/music/prepare'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tracks: [
+              {
+                videoId: song.videoId,
+                title: song.title,
+                artist: song.artist,
+                durationSec: song.durationSec,
+              },
+            ],
+          }),
+          signal,
+        }).catch(() => {});
+      }
+
+      if (signal.aborted) return;
+
+      const res = await fetch(streamUrl, { signal });
+      if (!res.ok || signal.aborted) return;
+
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('text/html') || ct.includes('application/json')) return;
+
+      const blob = await res.blob();
+      if (signal.aborted || !blob || blob.size < 4096) return;
+
+      const blobUrl = URL.createObjectURL(blob);
+      this.preloadedBlobs.set(streamUrl, blobUrl);
+      this.prunePreloadedBlobs();
+
+      // If desktop standby deck is still waiting on this URL, upgrade its src to the instant RAM Blob
+      if (!this.dsp.backgroundSafeAudio && this.preloadedUrl === streamUrl) {
+        const standby = this.getStandbyAudioElement();
+        if (standby.getAttribute('data-convx-url') === streamUrl && standby.paused && standby.readyState < 3) {
+          standby.src = blobUrl;
+          standby.load();
+        }
+      }
+    } catch {
+      // Ignore abort or transient network errors; direct streamUrl remains fallback
+    }
+  }
+
+  private prunePreloadedBlobs(): void {
+    while (this.preloadedBlobs.size > 3) {
+      const oldest = this.preloadedBlobs.entries().next().value as [string, string] | undefined;
+      if (!oldest) break;
+      const [key, blobUrl] = oldest;
+      if (key === this.preloadedUrl || blobUrl === this.activeBlobInUse) {
+        // Re-insert at end so we don't evict active/next blob
+        this.preloadedBlobs.delete(key);
+        this.preloadedBlobs.set(key, blobUrl);
+        if (this.preloadedBlobs.size <= 3) break;
+        continue;
+      }
+      this.preloadedBlobs.delete(key);
+      URL.revokeObjectURL(blobUrl);
     }
   }
 
@@ -528,17 +639,15 @@ export class ConvxAudioEngine {
     const streamUrl = buildSongStreamUrl(song);
     const useHw = streamUrl ? this.shouldUseHwPipeline() : false;
 
-    if (!useHw) {
+    if (!useHw && streamUrl) {
       const ctx = this.ensureDspGraph();
       if (ctx.state === 'suspended') {
-        await ctx.resume().catch(() => {});
+        ctx.resume().catch(() => {});
       }
     }
 
-    // Pause both pipelines cleanly before loading new track
-    this.pauseAllDecks();
-
-    this.activePipeline = useHw ? 'hw' : 'dsp';
+    const nextPipeline: 'hw' | 'dsp' = useHw ? 'hw' : 'dsp';
+    this.activePipeline = nextPipeline;
     this.currentSong = song;
     this.positionSec = Math.max(0, startAtSec);
     this.stepIndex = Math.floor(this.positionSec * 2);
@@ -548,23 +657,35 @@ export class ConvxAudioEngine {
 
     if (streamUrl) {
       const decks = this.getDecks();
-      // Check if standby deck already has this exact song preloaded!
-      const standbySlot = this.getStandbySlot();
-      if (decks[standbySlot].getAttribute('data-convx-url') === streamUrl && decks[standbySlot].readyState >= 2) {
-        this.activeSlot = standbySlot;
+      if (!this.dsp.backgroundSafeAudio) {
+        const standbySlot = this.getStandbySlot();
+        if (decks[standbySlot].getAttribute('data-convx-url') === streamUrl && decks[standbySlot].readyState >= 2) {
+          this.activeSlot = standbySlot;
+        }
       }
 
+      this.pauseOtherDecks(this.activePipeline, this.activeSlot);
+
       const activeEl = this.getActiveAudioElement();
-      if (activeEl.getAttribute('data-convx-url') !== streamUrl) {
-        this.setBuffering(true);
+      const cachedBlob = this.preloadedBlobs.get(streamUrl);
+      const targetSrc = cachedBlob || streamUrl;
+
+      if (activeEl.getAttribute('data-convx-url') !== streamUrl || (cachedBlob && activeEl.src !== cachedBlob)) {
+        this.setBuffering(!cachedBlob);
         activeEl.setAttribute('data-convx-url', streamUrl);
-        activeEl.src = streamUrl;
-        activeEl.load();
+        this.activeBlobInUse = cachedBlob || null;
+        activeEl.src = targetSrc;
       } else {
         this.setBuffering(activeEl.readyState < 2);
       }
 
-      activeEl.currentTime = this.positionSec;
+      if (startAtSec > 0 || activeEl.currentTime > 0.2) {
+        try {
+          activeEl.currentTime = this.positionSec;
+        } catch {
+          // ignore if metadata not loaded yet
+        }
+      }
       activeEl.playbackRate = this.dsp.playbackRate;
       activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
 
@@ -579,6 +700,7 @@ export class ConvxAudioEngine {
         console.warn('Audio play interrupted:', err);
       });
     } else {
+      this.pauseAllDecks();
       this.setBuffering(false);
       this.ensureDspGraph();
       if (this.ctx?.state === 'suspended') {
@@ -588,6 +710,17 @@ export class ConvxAudioEngine {
     }
 
     this.startClock();
+  }
+
+  private pauseOtherDecks(keepPipeline: 'hw' | 'dsp', keepSlot: DeckSlot): void {
+    for (const slot of ['A', 'B'] as DeckSlot[]) {
+      if (keepPipeline !== 'hw' || keepSlot !== slot) {
+        if (!this.hwDecks[slot].paused) this.hwDecks[slot].pause();
+      }
+      if (this.dspDecks && (keepPipeline !== 'dsp' || keepSlot !== slot)) {
+        if (!this.dspDecks[slot].paused) this.dspDecks[slot].pause();
+      }
+    }
   }
 
   private pauseAllDecks(): void {
@@ -673,6 +806,11 @@ export class ConvxAudioEngine {
   public destroy(): void {
     this.stopSynthTimer();
     this.stopClock();
+    this.prefetchController?.abort();
+    for (const blobUrl of this.preloadedBlobs.values()) {
+      URL.revokeObjectURL(blobUrl);
+    }
+    this.preloadedBlobs.clear();
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
@@ -690,11 +828,13 @@ export class ConvxAudioEngine {
     }
     for (const el of [this.hwDecks.A, this.hwDecks.B]) {
       el.pause();
+      el.removeAttribute('data-convx-url');
       el.src = '';
     }
     if (this.dspDecks) {
       for (const el of [this.dspDecks.A, this.dspDecks.B]) {
         el.pause();
+        el.removeAttribute('data-convx-url');
         el.src = '';
       }
     }
@@ -714,44 +854,98 @@ export class ConvxAudioEngine {
   }
 
   /**
-   * Synchronously swaps to the preloaded standby deck inside the exact `ended` event
-   * so Android Chrome / iOS Safari never drop OS media focus between tracks.
+   * Synchronously advances to the next track inside the native `ended` event.
+   *
+   * On mobile (`backgroundSafeAudio`), we reuse the exact same gesture-unlocked
+   * `<audio>` element (`activeEl`) with the RAM-cached Blob URL so iOS Safari and
+   * Android Chrome continue playback while locked without dropping OS audio focus.
    */
   private handleDeckFinished(): void {
     this.crossfadeInProgress = false;
-    const standby = this.getStandbyAudioElement();
+    const activeEl = this.getActiveAudioElement();
     const candidate = this.preloadedSong;
     const candidateUrl = this.preloadedUrl;
 
+    // Repeat-one synchronous loop on the same unlocked element
     if (
       candidate &&
       candidateUrl &&
-      standby.getAttribute('data-convx-url') === candidateUrl &&
-      standby.readyState >= 1
+      this.currentSong &&
+      candidate.id === this.currentSong.id &&
+      activeEl.getAttribute('data-convx-url') === candidateUrl
     ) {
-      // Synchronous handoff! No await/fetch before calling play()!
-      const nextSlot = this.getStandbySlot();
-      this.activeSlot = nextSlot;
-      this.currentSong = candidate;
-      this.preloadedSong = null;
-      this.preloadedUrl = null;
       this.positionSec = 0;
       this.isPlaying = true;
       this.setBuffering(false);
-
-      if (standby.currentTime > 0.2) standby.currentTime = 0;
-      standby.playbackRate = this.dsp.playbackRate;
-      standby.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
-
+      activeEl.currentTime = 0;
+      activeEl.playbackRate = this.dsp.playbackRate;
+      activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
       this.updateMediaSessionMetadata(candidate, true);
-      standby.play().catch(() => {
-        // If standby hadn't buffered yet, trigger full React track advance fallback
+      activeEl.play().catch(() => {
         this.onTrackEnded?.();
       });
-
       this.onTimeUpdate?.(0, candidate.durationSec);
       this.onAutoAdvanced?.(candidate);
       return;
+    }
+
+    if (candidate && candidateUrl) {
+      const cachedBlob = this.preloadedBlobs.get(candidateUrl);
+      const playableUrl = cachedBlob || candidateUrl;
+
+      // Mobile / lock-screen safe path: stay on the already-unlocked activeEl!
+      if (this.dsp.backgroundSafeAudio || this.activePipeline === 'hw') {
+        this.currentSong = candidate;
+        this.preloadedSong = null;
+        this.preloadedUrl = null;
+        this.positionSec = 0;
+        this.isPlaying = true;
+        this.setBuffering(!cachedBlob);
+        this.activeBlobInUse = cachedBlob || null;
+
+        this.updateMediaSessionMetadata(candidate, true);
+        activeEl.setAttribute('data-convx-url', candidateUrl);
+        activeEl.src = playableUrl;
+        activeEl.playbackRate = this.dsp.playbackRate;
+        activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
+        activeEl.play().catch(() => {
+          this.onTrackEnded?.();
+        });
+
+        this.onTimeUpdate?.(0, candidate.durationSec);
+        this.onAutoAdvanced?.(candidate);
+        return;
+      }
+
+      // Desktop / DSP path: swap to pre-buffered standby deck
+      const standby = this.getStandbyAudioElement();
+      if (standby.getAttribute('data-convx-url') === candidateUrl && standby.readyState >= 1) {
+        const nextSlot = this.getStandbySlot();
+        this.activeSlot = nextSlot;
+        this.currentSong = candidate;
+        this.preloadedSong = null;
+        this.preloadedUrl = null;
+        this.positionSec = 0;
+        this.isPlaying = true;
+        this.setBuffering(false);
+        this.activeBlobInUse = cachedBlob || null;
+
+        if (standby.currentTime > 0.2) standby.currentTime = 0;
+        standby.playbackRate = this.dsp.playbackRate;
+        standby.volume = 1;
+
+        this.updateMediaSessionMetadata(candidate, true);
+        standby.play().catch(() => {
+          // Fall back to already-unlocked primary element
+          activeEl.setAttribute('data-convx-url', candidateUrl);
+          activeEl.src = playableUrl;
+          activeEl.play().catch(() => this.onTrackEnded?.());
+        });
+
+        this.onTimeUpdate?.(0, candidate.durationSec);
+        this.onAutoAdvanced?.(candidate);
+        return;
+      }
     }
 
     this.isPlaying = false;
@@ -764,12 +958,21 @@ export class ConvxAudioEngine {
     const streamUrl = buildSongStreamUrl(this.currentSong);
     if (streamUrl) {
       const activeEl = this.getActiveAudioElement();
+
+      // Missed-ended watchdog if OS suspended timer right at track completion
+      if (activeEl.ended) {
+        this.handleDeckFinished();
+        return;
+      }
+
       const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : this.currentSong.durationSec;
       const cur = activeEl.currentTime || 0;
       this.positionSec = cur;
 
-      // Crossfade lookahead in background worker (never throttled like rAF!)
+      // Dual-deck crossfade lookahead (desktop/DSP only; skipped in backgroundSafeAudio mobile mode)
       if (
+        !this.dsp.backgroundSafeAudio &&
+        this.activePipeline === 'dsp' &&
         this.crossfadeDurationSec > 0 &&
         !this.crossfadeInProgress &&
         dur > this.crossfadeDurationSec + 6 &&
@@ -786,13 +989,12 @@ export class ConvxAudioEngine {
         }
       }
 
-      if (this.crossfadeInProgress && dur > 0) {
+      if (this.crossfadeInProgress && dur > 0 && !this.dsp.backgroundSafeAudio) {
         const standby = this.getStandbyAudioElement();
         const remaining = Math.max(0, dur - cur);
         const progress = 1 - Math.min(1, remaining / Math.max(1, this.crossfadeDurationSec));
-        const targetVol = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
-        activeEl.volume = Math.max(0, targetVol * (1 - progress));
-        standby.volume = Math.min(targetVol, targetVol * progress);
+        activeEl.volume = Math.max(0, 1 - progress);
+        standby.volume = Math.min(1, progress);
       }
 
       this.onTimeUpdate?.(cur, dur);

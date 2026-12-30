@@ -23,7 +23,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       <button
         type="button"
         onClick={install}
-        title="Install Convx Music app"
+        title="Install NGAF app"
         className={
           compact
             ? 'min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-[var(--convx-accent)] text-white text-xs font-semibold shadow-sm hover:opacity-95 transition'
@@ -63,7 +63,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               className="w-full max-w-sm rounded-3xl bg-[var(--convx-card)] border border-black/10 dark:border-white/12 p-6 shadow-2xl space-y-3"
             >
               <h3 className="text-lg font-bold tracking-tight">
-                {isIOS ? 'Install on iPhone / iPad' : 'Install Convx Music'}
+                {isIOS ? 'Install on iPhone / iPad' : 'Install NGAF'}
               </h3>
               {isIOS ? (
                 <p className="text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">
@@ -71,7 +71,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                   <br />
                   2. Scroll down and tap <strong>Add to Home Screen</strong>.
                   <br />
-                  3. Open Convx from your Home Screen for uninterrupted lock-screen playback.
+                  3. Open NGAF from your Home Screen for uninterrupted lock-screen playback.
                 </p>
               ) : (
                 <p className="text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">

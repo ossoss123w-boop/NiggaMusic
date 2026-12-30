@@ -55,8 +55,8 @@ const LIBRARY_STORAGE_KEY = 'convx_library_v1';
 
 const isTouchDevice =
   typeof window !== 'undefined' &&
-  typeof window.matchMedia === 'function' &&
-  window.matchMedia('(pointer: coarse)').matches;
+  ((typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
 
 export const DEFAULT_HOME_SECTIONS = [
   { id: 'hero', label: 'Featured Card', visible: true },
@@ -392,6 +392,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [isBuffering, setIsBuffering] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [shuffle, setShuffle] = useState(false);
+  const [shuffleSeed, setShuffleSeed] = useState(1);
   const [repeat, setRepeat] = useState<RepeatMode>('all');
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [volume, setVolume] = useState(0.85);
@@ -673,46 +674,6 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [currentSong]);
 
-  // Compute & aggressively preload the next track into standby <audio> deck + server cache
-  useEffect(() => {
-    if (!currentSong || queue.length === 0) {
-      engineRef.current?.preloadNext(null);
-      return;
-    }
-
-    let nextIdx = -1;
-    if (repeat === 'one') {
-      nextIdx = queueIndex;
-    } else if (queueIndex + 1 < queue.length) {
-      nextIdx = queueIndex + 1;
-    } else if (repeat === 'all') {
-      nextIdx = 0;
-    }
-
-    const nextCandidate = nextIdx >= 0 ? queue[nextIdx] : null;
-    const afterNext = nextIdx >= 0 && nextIdx + 1 < queue.length ? queue[nextIdx + 1] : null;
-    engineRef.current?.preloadNext(nextCandidate);
-
-    const prepareList = [nextCandidate, afterNext].filter((s): s is Song => Boolean(s));
-    if (prepareList.length > 0) {
-      prepareUpcomingTracks(prepareList);
-    }
-  }, [currentSong, queue, queueIndex, repeat]);
-
-  // Handle synchronous background auto-advance triggered directly by AudioEngine deck handoff
-  useEffect(() => {
-    autoAdvancedRef.current = (advancedSong: Song) => {
-      setCurrentTimeSec(0);
-      setIsPlaying(true);
-      const nextIdx = queue.findIndex((s, i) => i > queueIndex && s.id === advancedSong.id);
-      const fallbackIdx = nextIdx >= 0 ? nextIdx : queue.findIndex((s) => s.id === advancedSong.id);
-      if (fallbackIdx >= 0) {
-        setQueueIndex(fallbackIdx);
-      }
-      recordListen(advancedSong);
-    };
-  }, [queue, queueIndex, recordListen]);
-
   const resolveEffectiveSong = useCallback(
     (song: Song): Song => {
       const off = offlineMap[song.id];
@@ -728,6 +689,118 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     },
     [offlineMap],
   );
+
+  // Compute deterministic upcoming index (respects shuffle, repeat, and offline availability)
+  const plannedNextIdx = useMemo(() => {
+    if (queue.length === 0) return -1;
+    if (repeat === 'one') return queueIndex;
+
+    const isPlayableNow = (s: Song) =>
+      typeof navigator === 'undefined' ||
+      navigator.onLine ||
+      Boolean(s.localObjectUrl || offlineMap[s.id] || s.isLocal || !s.videoId);
+
+    if (shuffle && queue.length > 1) {
+      const candidates = queue
+        .map((s, i) => ({ s, i }))
+        .filter(({ s, i }) => i !== queueIndex && isPlayableNow(s))
+        .map(({ i }) => i);
+      if (candidates.length > 0) {
+        const hash = Math.abs((shuffleSeed * 2654435761 + queueIndex * 31) | 0);
+        return candidates[hash % candidates.length];
+      }
+    }
+
+    let idx = queueIndex + 1;
+    while (idx < queue.length && !isPlayableNow(queue[idx])) {
+      idx++;
+    }
+    if (idx < queue.length) return idx;
+    if (repeat === 'all') {
+      const firstPlayable = queue.findIndex(isPlayableNow);
+      return firstPlayable >= 0 ? firstPlayable : 0;
+    }
+    return -1;
+  }, [queue, queueIndex, repeat, shuffle, shuffleSeed, offlineMap]);
+
+  // Proactively expand Up Next radio before reaching the end of the queue in background
+  const upNextFetchedForIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !currentSong?.videoId ||
+      repeat !== 'off' ||
+      !settings.autoplaySimilar ||
+      typeof navigator === 'undefined' ||
+      !navigator.onLine
+    ) {
+      return;
+    }
+    if (queueIndex < Math.max(0, queue.length - 2)) return;
+    if (upNextFetchedForIdRef.current === currentSong.id) return;
+    upNextFetchedForIdRef.current = currentSong.id;
+
+    let cancelled = false;
+    fetchYtmUpNext(currentSong.videoId)
+      .then((upNext) => {
+        if (cancelled || upNext.length === 0) return;
+        const converted = upNext.map(ytmTrackToSong);
+        registerSongs(converted);
+        setQueue((curr) => {
+          const existingIds = new Set(curr.map((c) => c.id));
+          const additions = converted.filter((c) => !existingIds.has(c.id));
+          return additions.length > 0 ? [...curr, ...additions] : curr;
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs]);
+
+  // Compute & aggressively preload the next track into RAM Blob + server cache
+  useEffect(() => {
+    if (!currentSong || queue.length === 0) {
+      engineRef.current?.preloadNext(null);
+      return;
+    }
+
+    const rawNext = plannedNextIdx >= 0 ? queue[plannedNextIdx] : null;
+    const nextCandidate = rawNext ? resolveEffectiveSong(rawNext) : null;
+    const afterNextRaw =
+      plannedNextIdx >= 0 && plannedNextIdx + 1 < queue.length ? queue[plannedNextIdx + 1] : null;
+    const afterNext = afterNextRaw ? resolveEffectiveSong(afterNextRaw) : null;
+
+    engineRef.current?.preloadNext(nextCandidate);
+
+    const prepareList = [nextCandidate, afterNext].filter(
+      (s): s is Song => Boolean(s && s.videoId && !s.localObjectUrl),
+    );
+    if (prepareList.length > 0) {
+      void prepareUpcomingTracks(prepareList);
+    }
+  }, [currentSong, queue, plannedNextIdx, resolveEffectiveSong]);
+
+  // Handle synchronous background auto-advance triggered directly by AudioEngine deck handoff
+  useEffect(() => {
+    autoAdvancedRef.current = (advancedSong: Song) => {
+      setCurrentTimeSec(0);
+      setIsPlaying(true);
+      setShuffleSeed((s) => s + 1);
+      if (repeat !== 'one') {
+        if (plannedNextIdx >= 0 && queue[plannedNextIdx]?.id === advancedSong.id) {
+          setQueueIndex(plannedNextIdx);
+        } else {
+          const nextIdx = queue.findIndex((s, i) => i > queueIndex && s.id === advancedSong.id);
+          const fallbackIdx = nextIdx >= 0 ? nextIdx : queue.findIndex((s) => s.id === advancedSong.id);
+          if (fallbackIdx >= 0) {
+            setQueueIndex(fallbackIdx);
+          }
+        }
+      }
+      recordListen(advancedSong);
+    };
+  }, [queue, queueIndex, plannedNextIdx, repeat, recordListen]);
 
   // Hydrate saved offline tracks from IndexedDB on boot
   useEffect(() => {
@@ -857,40 +930,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         navigator.onLine ||
         Boolean(s.localObjectUrl || offlineMap[s.id] || s.isLocal || !s.videoId);
 
-      let nextIdx = queueIndex + 1;
-      if (shuffle && queue.length > 1) {
-        const candidates = queue
-          .map((s, i) => ({ s, i }))
-          .filter(({ s, i }) => i !== queueIndex && isPlayableNow(s))
-          .map(({ i }) => i);
-        if (candidates.length > 0) {
-          nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-        }
-      } else {
-        // When offline, advance to the next playable offline track if possible
-        while (nextIdx < queue.length && !isPlayableNow(queue[nextIdx])) {
-          nextIdx++;
-        }
-        if (nextIdx >= queue.length) {
-          if (repeat === 'all') {
+      let nextIdx = plannedNextIdx;
+      if (nextIdx < 0) {
+        if (settings.autoplaySimilar) {
+          const unseen = songs.filter((s) => !queue.some((q) => q.id === s.id) && isPlayableNow(s));
+          if (unseen.length > 0) {
+            const added = unseen[0];
+            setQueue((prev) => [...prev, added]);
+            nextIdx = queue.length;
+          } else {
             const firstPlayable = queue.findIndex(isPlayableNow);
             nextIdx = firstPlayable >= 0 ? firstPlayable : 0;
-          } else if (settings.autoplaySimilar) {
-            const unseen = songs.filter((s) => !queue.some((q) => q.id === s.id) && isPlayableNow(s));
-            if (unseen.length > 0) {
-              const added = unseen[0];
-              setQueue((prev) => [...prev, added]);
-              nextIdx = queue.length;
-            } else {
-              const firstPlayable = queue.findIndex(isPlayableNow);
-              nextIdx = firstPlayable >= 0 ? firstPlayable : 0;
-            }
-          } else {
-            setIsPlaying(false);
-            return;
           }
+        } else {
+          setIsPlaying(false);
+          return;
         }
       }
+      setShuffleSeed((s) => s + 1);
 
       const outgoing = queue[queueIndex];
       const incoming = queue[nextIdx] ?? songs.find(isPlayableNow) ?? songs[0];
@@ -919,8 +976,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [
       queue,
       queueIndex,
+      plannedNextIdx,
       repeat,
-      shuffle,
       settings.autoplaySimilar,
       settings.crossfadeEnabled,
       settings.autoDjEnabled,

@@ -125,7 +125,7 @@ export const EqualizerModal: React.FC = () => {
         {/* Header */}
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold tracking-tight">Convx Equalizer</h2>
+            <h2 className="text-xl font-bold tracking-tight">NGAF Equalizer</h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
               Pro-grade acoustic tuning, Dolby/Dirac curves, and AutoEq .txt import
             </p>

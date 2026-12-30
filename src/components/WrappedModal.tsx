@@ -16,7 +16,7 @@ export const WrappedModal: React.FC = () => {
 
   const slides = [
     {
-      kicker: 'Convx Wrapped 2025',
+      kicker: 'NGAF Wrapped 2025',
       title: 'It is time to see what you have been listening to.',
       body: `You explored ${artists.length} unique artists and ${albums.length} albums with lossless precision.`,
       artwork: topAlbum.artworkUrl,
@@ -40,7 +40,7 @@ export const WrappedModal: React.FC = () => {
       artwork: topSongs[1]?.artworkUrl ?? topAlbum.artworkUrl,
     },
     {
-      kicker: 'Thanks for listening with Convx',
+      kicker: 'Thanks for listening with NGAF',
       title: 'Your 2025 Wrapped Playlist is ready',
       body: 'Save your top rotation directly to your library.',
       artwork: topAlbum.artworkUrl,

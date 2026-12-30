@@ -1,4 +1,5 @@
 import { ARTWORK_ASSETS } from '../data/catalog';
+import { apiUrl } from '../lib/api-url';
 import { Song } from '../types/music';
 
 export interface YtmApiTrack {
@@ -52,6 +53,18 @@ export interface YtmSearchResponse {
   playlists: YtmCardItem[];
 }
 
+async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T> {
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    throw new Error('El servidor backend de música (/api) no está disponible en este dominio.');
+  }
+  const data = (await res.json()) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data?.error || fallbackMsg);
+  }
+  return data;
+}
+
 export function ytmTrackToSong(track: YtmApiTrack): Song {
   // Deterministic BPM estimate for Auto-DJ compatibility across online tracks
   let hash = 0;
@@ -98,15 +111,13 @@ export function ytmCardToSong(item: YtmCardItem): Song {
 }
 
 export async function fetchYtmHome(): Promise<YtmHomeResponse> {
-  const res = await fetch('/api/ytm/home');
-  if (!res.ok) throw new Error('Failed to load YouTube Music home');
-  return res.json();
+  const res = await fetch(apiUrl('/api/ytm/home'));
+  return parseJsonOrThrow<YtmHomeResponse>(res, 'Failed to load YouTube Music home');
 }
 
 export async function fetchYtmExplore(): Promise<YtmExploreResponse> {
-  const res = await fetch('/api/ytm/explore');
-  if (!res.ok) throw new Error('Failed to load YouTube Music explore');
-  return res.json();
+  const res = await fetch(apiUrl('/api/ytm/explore'));
+  return parseJsonOrThrow<YtmExploreResponse>(res, 'Failed to load YouTube Music explore');
 }
 
 export async function searchYtmCatalog(
@@ -114,16 +125,17 @@ export async function searchYtmCatalog(
   scope: 'all' | 'songs' | 'albums' | 'artists' | 'playlists' = 'all',
 ): Promise<YtmSearchResponse> {
   const params = new URLSearchParams({ q: query, scope });
-  const res = await fetch(`/api/ytm/search?${params.toString()}`);
-  if (!res.ok) throw new Error('YouTube Music search failed');
-  return res.json();
+  const res = await fetch(apiUrl(`/api/ytm/search?${params.toString()}`));
+  return parseJsonOrThrow<YtmSearchResponse>(res, 'YouTube Music search failed');
 }
 
 export async function fetchYtmSuggestions(query: string): Promise<string[]> {
   if (!query.trim()) return [];
   const params = new URLSearchParams({ q: query });
-  const res = await fetch(`/api/ytm/suggest?${params.toString()}`);
+  const res = await fetch(apiUrl(`/api/ytm/suggest?${params.toString()}`));
   if (!res.ok) return [];
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return [];
   const data = (await res.json()) as { suggestions?: string[] };
   return data.suggestions || [];
 }
@@ -136,9 +148,8 @@ export async function fetchYtmAlbum(id: string): Promise<{
   artworkUrl: string;
   tracks: YtmApiTrack[];
 }> {
-  const res = await fetch(`/api/ytm/album/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error('Failed to load album');
-  return res.json();
+  const res = await fetch(apiUrl(`/api/ytm/album/${encodeURIComponent(id)}`));
+  return parseJsonOrThrow(res, 'Failed to load album');
 }
 
 export async function fetchYtmArtist(id: string): Promise<{
@@ -150,9 +161,8 @@ export async function fetchYtmArtist(id: string): Promise<{
   topSongs: YtmApiTrack[];
   albums: YtmCardItem[];
 }> {
-  const res = await fetch(`/api/ytm/artist/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error('Failed to load artist');
-  return res.json();
+  const res = await fetch(apiUrl(`/api/ytm/artist/${encodeURIComponent(id)}`));
+  return parseJsonOrThrow(res, 'Failed to load artist');
 }
 
 export async function fetchYtmPlaylist(id: string): Promise<{
@@ -162,14 +172,15 @@ export async function fetchYtmPlaylist(id: string): Promise<{
   artworkUrl: string;
   tracks: YtmApiTrack[];
 }> {
-  const res = await fetch(`/api/ytm/playlist/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error('Failed to load playlist');
-  return res.json();
+  const res = await fetch(apiUrl(`/api/ytm/playlist/${encodeURIComponent(id)}`));
+  return parseJsonOrThrow(res, 'Failed to load playlist');
 }
 
 export async function fetchYtmUpNext(videoId: string): Promise<YtmApiTrack[]> {
-  const res = await fetch(`/api/ytm/upnext/${encodeURIComponent(videoId)}`);
+  const res = await fetch(apiUrl(`/api/ytm/upnext/${encodeURIComponent(videoId)}`));
   if (!res.ok) return [];
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return [];
   const data = (await res.json()) as { tracks?: YtmApiTrack[] };
   return data.tracks || [];
 }
@@ -185,15 +196,17 @@ export async function fetchSyncedLyrics(song: Song): Promise<{
     duration: String(Math.round(song.durationSec || 0)),
   });
   if (song.videoId) params.set('videoId', song.videoId);
-  const res = await fetch(`/api/lyrics?${params.toString()}`);
+  const res = await fetch(apiUrl(`/api/lyrics?${params.toString()}`));
   if (!res.ok) return { syncedLyrics: null, plainLyrics: null, source: 'none' };
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return { syncedLyrics: null, plainLyrics: null, source: 'none' };
   return res.json();
 }
 
-export function prepareUpcomingTracks(songs: Song[]): void {
+export async function prepareUpcomingTracks(songs: Song[]): Promise<void> {
   const targets = songs
     .filter((s) => Boolean(s.videoId))
-    .slice(0, 2)
+    .slice(0, 3)
     .map((s) => ({
       videoId: s.videoId,
       title: s.title,
@@ -201,11 +214,15 @@ export function prepareUpcomingTracks(songs: Song[]): void {
       durationSec: s.durationSec,
     }));
   if (targets.length === 0) return;
-  fetch('/api/music/prepare', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tracks: targets }),
-  }).catch(() => {});
+  try {
+    await fetch(apiUrl('/api/music/prepare'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracks: targets }),
+    });
+  } catch {
+    // ignore background prepare failures
+  }
 }
 
 export async function fetchResolvedMusicVideo(song: Song): Promise<{
@@ -218,8 +235,12 @@ export async function fetchResolvedMusicVideo(song: Song): Promise<{
     artist: song.artist,
   });
   if (song.videoId) params.set('videoId', song.videoId);
-  const res = await fetch(`/api/video/resolve?${params.toString()}`);
+  const res = await fetch(apiUrl(`/api/video/resolve?${params.toString()}`));
   if (!res.ok) {
+    return { videoId: song.videoId || '', title: song.title, isMusicVideo: false };
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
     return { videoId: song.videoId || '', title: song.title, isMusicVideo: false };
   }
   return res.json();
@@ -254,28 +275,20 @@ export interface BatchMatchItem {
 }
 
 export async function extractPlaylistFromLink(url: string): Promise<ExtractedPlaylistResponse> {
-  const res = await fetch('/api/playlist/extract', {
+  const res = await fetch(apiUrl('/api/playlist/extract'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
   });
-  const data = (await res.json()) as ExtractedPlaylistResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'No se pudo leer la playlist del enlace.');
-  }
-  return data;
+  return parseJsonOrThrow<ExtractedPlaylistResponse>(res, 'No se pudo leer la playlist del enlace.');
 }
 
 export async function matchPlaylistTracksBatch(tracks: RawImportedTrack[]): Promise<BatchMatchItem[]> {
-  const res = await fetch('/api/playlist/match-batch', {
+  const res = await fetch(apiUrl('/api/playlist/match-batch'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tracks }),
   });
-  const data = (await res.json()) as { results?: BatchMatchItem[]; error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Error buscando canciones.');
-  }
+  const data = await parseJsonOrThrow<{ results?: BatchMatchItem[] }>(res, 'Error buscando canciones.');
   return data.results || [];
 }
-
