@@ -21,8 +21,15 @@ export interface MediaSessionActions {
   onSeek: (sec: number) => void;
 }
 
-type DeckSlot = 'A' | 'B';
-type StreamMode = 'full' | 'preview-or-none';
+type ActivePipeline = 'hw' | 'dsp' | 'yt';
+type ResolveStatus = 'ready' | 'yt-fallback' | 'failed';
+
+interface ResolvedTrackEntry {
+  status: ResolveStatus;
+  streamUrl: string | null;
+  resolvedVideoId?: string;
+  resolvedAt: number;
+}
 
 interface YTPlayerOptions {
   host?: string;
@@ -64,10 +71,23 @@ declare global {
   }
 }
 
+const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
+const RESOLVE_TIMEOUT_MS = 8500;
+const STREAM_LOAD_TIMEOUT_MS = 12500;
+
 let ytApiPromise: Promise<YTNamespace> | null = null;
+
+function clamp01(val: number): number {
+  if (!Number.isFinite(val)) return 1;
+  return Math.max(0, Math.min(1, val));
+}
 
 function isValidYouTubeVideoId(id?: string): id is string {
   return Boolean(id && /^[a-zA-Z0-9_-]{11}$/.test(id));
+}
+
+function getTrackCacheKey(song: Song): string {
+  return song.videoId || song.id;
 }
 
 function createSilentKeepAliveWavUrl(): string | null {
@@ -85,15 +105,15 @@ function createSilentKeepAliveWavUrl(): string | null {
     writeStr(8, 'WAVE');
     writeStr(12, 'fmt ');
     view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, 1, true); // mono
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
     view.setUint32(24, sampleRate, true);
     view.setUint32(28, sampleRate, true);
     view.setUint16(32, 1, true);
     view.setUint16(34, 8, true);
     writeStr(36, 'data');
     view.setUint32(40, numSamples, true);
-    new Uint8Array(buffer, 44).fill(128); // 8-bit unsigned silence = 0x80
+    new Uint8Array(buffer, 44).fill(128);
     return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
   } catch {
     return null;
@@ -164,35 +184,49 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
   return ytApiPromise;
 }
 
-export function buildSongStreamUrl(song: Song): string | null {
+export function buildSongResolveUrl(song: Song): string | null {
+  const id = song.videoId || song.id;
+  if (!id) return null;
+  const params = new URLSearchParams({ id });
+  if (song.title) params.set('title', song.title);
+  if (song.artist) params.set('artist', song.artist);
+  if (song.durationSec) params.set('duration', String(Math.max(0, Math.round(song.durationSec))));
+  return apiUrl(`/api/resolve?${params.toString()}`);
+}
+
+export function buildSongStreamUrl(song: Song, resolvedIdOverride?: string): string | null {
   if (song.localObjectUrl) return song.localObjectUrl;
   if (song.streamUrl) return song.streamUrl;
-  if (song.videoId) {
-    const params = new URLSearchParams({
-      videoId: song.videoId,
-      title: song.title,
-      artist: song.artist,
-      duration: String(Math.max(0, Math.round(song.durationSec || 0))),
-    });
-    return apiUrl(`/api/music/stream?${params.toString()}`);
-  }
-  return null;
+  const id = resolvedIdOverride || song.videoId;
+  if (!id) return null;
+  const params = new URLSearchParams({ id });
+  if (song.title) params.set('title', song.title);
+  if (song.artist) params.set('artist', song.artist);
+  if (song.durationSec) params.set('duration', String(Math.max(0, Math.round(song.durationSec))));
+  return apiUrl(`/api/stream?${params.toString()}`);
 }
 
 /**
- * Background-proof Dual-Deck Audio Engine with Web Worker clock & Web Audio DSP.
+ * Single-Element Background-Proof Audio Engine.
  *
- * Key anti-suspension guarantees:
- * 1. Dual persistent <audio> decks preload Track N+1 into browser buffers BEFORE Track N ends.
- * 2. Synchronous deck handoff inside the native `ended` event (or Worker crossfade lookahead)
- *    with zero async fetch delay so Mobile Chrome / iOS Safari never drops OS audio focus.
- * 3. Web Worker 350ms heartbeat replaces requestAnimationFrame for background tab/screen-off reliability.
- * 4. Optional Hardware-Direct <audio> pipeline (backgroundSafeAudio) bypasses WebAudio node graph
- *    on mobile devices so OS MediaPlayer keeps playing even when screen locks or switching apps.
- * 5. Automatic official YouTube IFrame fallback when no verified unedited full audio file exists on server.
+ * Architecture guarantees for mobile background playback:
+ * 1. Uses ONE persistent HTML5 <audio> element (`this.audioEl`) for the entire app lifetime.
+ *    Never instantiates a new Audio() on track changes, preserving OS/Safari/Chrome audio focus.
+ * 2. Pre-resolves the next 2 tracks in queue via `/api/resolve?id=...` before `ended`.
+ *    Inside `ended`, switches `this.audioEl.src` synchronously to `/api/stream?id=...` and calls `.play()` with zero await/fetch.
+ * 3. True direct AudioContext bypass when EQ/Spatial is off or `backgroundSafeAudio` is enabled
+ *    (never calls `createMediaElementSource` unless DSP is actively turned on).
+ * 4. Full `navigator.mediaSession` metadata/actions/positionState + `navigator.audioSession.type = 'playback'`.
+ * 5. Double-fire `ended` guard, full timer/listener cleanup, and instant fallback/skip on 403/502/timeout.
  */
 export class ConvxAudioEngine {
+  // Single persistent HTML5 <audio> element across the entire app
+  private readonly audioEl: HTMLAudioElement;
+  private readonly audioEventsAbort = new AbortController();
+
+  // Optional WebAudio DSP graph (only wired when EQ/Spatial is actively enabled)
   private ctx: AudioContext | null = null;
+  private mediaSource: MediaElementAudioSourceNode | null = null;
   private inputBus: GainNode | null = null;
   private preampNode: GainNode | null = null;
   private eqNodes: BiquadFilterNode[] = [];
@@ -205,36 +239,31 @@ export class ConvxAudioEngine {
   private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
 
-  // Hardware-direct persistent <audio> decks (never wired to AudioContext)
-  private hwDecks: Record<DeckSlot, HTMLAudioElement>;
-  // WebAudio-wired persistent <audio> decks (for 10-band EQ + Spatial + FFT)
-  private dspDecks: Record<DeckSlot, HTMLAudioElement> | null = null;
-  private dspSources: Record<DeckSlot, MediaElementAudioSourceNode> | null = null;
-
-  // Official headless YouTube IFrame fallback player
+  // Fallback headless YouTube IFrame player (used only if Render/backend returns 403/502/timeout/ready:false)
   private ytHostContainer: HTMLDivElement | null = null;
   private ytPlayer: YTPlayer | null = null;
   private ytPlayerReady = false;
-  private ytPendingPlay: { videoId: string; startSec: number; gen: number } | null = null;
-  private ytEndedForGen = -1;
+  private ytPendingPlay: { videoId: string; startSec: number; token: number } | null = null;
   private ytAutoResumeCount = 0;
   private ytAutoResumeTimer: number | null = null;
-  private isUserPausing = false;
   private ytKeepAliveUrl: string | null = null;
-  private ytKeepAliveAudio: HTMLAudioElement | null = null;
+  private keepAliveActive = false;
 
-  private activeSlot: DeckSlot = 'A';
-  private activePipeline: 'hw' | 'dsp' | 'yt' = 'hw';
-  private preloadedSong: Song | null = null;
-  private preloadedUrl: string | null = null;
-  private preloadedBlobs = new Map<string, string>();
-  private streamModeCache = new Map<string, StreamMode>();
-  private resolvedVideoIdCache = new Map<string, string>();
-  private prefetchController: AbortController | null = null;
-  private activeBlobInUse: string | null = null;
-  private crossfadeInProgress = false;
-  private crossfadeDurationSec = 0;
-  private loadGen = 0;
+  // Queue & resolution cache (next 2 songs pre-resolved before `ended`)
+  private upcomingSongs: Song[] = [];
+  private resolvedCache = new Map<string, ResolvedTrackEntry>();
+  private inFlightResolves = new Map<string, Promise<ResolvedTrackEntry>>();
+  private resolveAbortControllers = new Set<AbortController>();
+
+  // Playback state & guards
+  private activePipeline: ActivePipeline = 'hw';
+  private playToken = 0;
+  private handledEndedToken = -1;
+  private fallbackAttemptedToken = -1;
+  private isAdvancing = false;
+  private isUserPausing = false;
+  private streamLoadTimer: number | null = null;
+  private visibilityTimers: number[] = [];
 
   private currentSong: Song | null = null;
   private isPlaying = false;
@@ -275,91 +304,203 @@ export class ConvxAudioEngine {
     this.onError = callbacks?.onError;
     this.mediaActions = callbacks?.mediaActions;
 
-    this.hwDecks = {
-      A: this.createAudioElement('hw', 'A'),
-      B: this.createAudioElement('hw', 'B'),
-    };
+    // Create ONE single persistent <audio> element for the entire app
+    this.audioEl = new Audio();
+    this.audioEl.preload = 'auto';
+    this.audioEl.crossOrigin = 'anonymous';
+    this.audioEl.setAttribute('playsinline', '');
+    this.audioEl.setAttribute('webkit-playsinline', '');
+    this.audioEl.setAttribute('x-webkit-airplay', 'allow');
 
+    this.attachSingleAudioListeners();
+    this.ensureAudioSessionPlayback();
     this.initWorkerClock();
     this.registerVisibilityListener();
     this.registerMediaSessionHandlers();
   }
 
-  private createAudioElement(pipeline: 'hw' | 'dsp', slot: DeckSlot): HTMLAudioElement {
-    const el = new Audio();
-    el.preload = 'auto';
-    el.crossOrigin = 'anonymous';
-    el.setAttribute('playsinline', '');
-    el.setAttribute('webkit-playsinline', '');
-
-    el.addEventListener('timeupdate', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      if (this.currentSong && buildSongStreamUrl(this.currentSong)) {
-        this.positionSec = el.currentTime || 0;
-        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined;
-        this.onTimeUpdate?.(this.positionSec, dur);
-        this.syncMediaPositionState(dur ?? this.currentSong.durationSec);
+  private ensureAudioSessionPlayback(): void {
+    if (typeof navigator === 'undefined') return;
+    const nav = navigator as Navigator & { audioSession?: { type: string } };
+    if (nav.audioSession) {
+      try {
+        if (nav.audioSession.type !== 'playback') {
+          nav.audioSession.type = 'playback';
+        }
+      } catch {
+        // unsupported on this browser
       }
-    });
-
-    el.addEventListener('waiting', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      this.setBuffering(true);
-    });
-
-    el.addEventListener('playing', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      this.setBuffering(false);
-    });
-
-    el.addEventListener('canplay', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      this.setBuffering(false);
-    });
-
-    el.addEventListener('error', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      this.setBuffering(false);
-      const declaredUrl = el.getAttribute('data-convx-url') || '';
-      const activeStreamUrl = this.currentSong ? buildSongStreamUrl(this.currentSong) : null;
-      if (!declaredUrl || !activeStreamUrl || declaredUrl !== activeStreamUrl) return;
-
-      // If an in-RAM blob URL failed, fall back once to the direct stream URL
-      if (el.src.startsWith('blob:') && !declaredUrl.startsWith('blob:')) {
-        this.preloadedBlobs.delete(declaredUrl);
-        this.activeBlobInUse = null;
-        el.src = declaredUrl;
-        el.play().catch(() => {
-          if (this.isPlaying && this.currentSong) {
-            this.onError?.(`Could not stream "${this.currentSong.title}". Skipping to next track…`);
-            this.handleDeckFinished();
-          }
-        });
-        return;
-      }
-
-      if (this.isPlaying && this.currentSong) {
-        this.onError?.(`Could not stream "${this.currentSong.title}". Skipping to next track…`);
-        this.handleDeckFinished();
-      }
-    });
-
-    el.addEventListener('ended', () => {
-      if (!this.isActiveElement(pipeline, slot)) return;
-      this.handleDeckFinished();
-    });
-
-    return el;
+    }
   }
 
-  private isActiveElement(pipeline: 'hw' | 'dsp', slot: DeckSlot): boolean {
-    return this.activePipeline === pipeline && this.activeSlot === slot;
+  private shouldUseDirectBypass(): boolean {
+    if (this.dsp.backgroundSafeAudio || this.dsp.bitPerfect) return true;
+    return !this.dsp.eqEnabled && !this.dsp.spatialEnabled;
+  }
+
+  private attachSingleAudioListeners(): void {
+    const signal = this.audioEventsAbort.signal;
+
+    this.audioEl.addEventListener(
+      'timeupdate',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        this.positionSec = this.audioEl.currentTime || 0;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : undefined;
+        this.onTimeUpdate?.(this.positionSec, dur);
+        this.syncMediaPositionState(dur ?? this.currentSong.durationSec);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.syncMediaPositionState(dur);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'waiting',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.setBuffering(true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'playing',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.clearStreamLoadTimer();
+        this.setBuffering(false);
+        this.ensureAudioSessionPlayback();
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'canplay',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.clearStreamLoadTimer();
+        this.setBuffering(false);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'error',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.clearStreamLoadTimer();
+        this.setBuffering(false);
+        if (!this.isPlaying || !this.currentSong) return;
+        const song = this.currentSong;
+        const token = this.playToken;
+        this.markTrackFailed(song);
+        this.handleStreamFailure(song, token);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'ended',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.handleAudioEnded();
+      },
+      { signal },
+    );
   }
 
   private setBuffering(next: boolean): void {
     if (this.isBuffering === next) return;
     this.isBuffering = next;
     this.onBufferingChange?.(next);
+  }
+
+  private clearStreamLoadTimer(): void {
+    if (this.streamLoadTimer !== null) {
+      window.clearTimeout(this.streamLoadTimer);
+      this.streamLoadTimer = null;
+    }
+  }
+
+  private clearTrackTimers(): void {
+    this.clearStreamLoadTimer();
+    this.stopSynthTimer();
+    if (this.ytAutoResumeTimer !== null) {
+      window.clearTimeout(this.ytAutoResumeTimer);
+      this.ytAutoResumeTimer = null;
+    }
+    for (const id of this.visibilityTimers) {
+      window.clearTimeout(id);
+    }
+    this.visibilityTimers = [];
+  }
+
+  private startStreamLoadWatchdog(song: Song, token: number): void {
+    this.clearStreamLoadTimer();
+    if (song.localObjectUrl) return;
+    this.streamLoadTimer = window.setTimeout(() => {
+      this.streamLoadTimer = null;
+      if (!this.isPlaying || token !== this.playToken || this.activePipeline === 'yt') return;
+      if (this.audioEl.readyState < 2 && this.audioEl.paused) {
+        this.markTrackFailed(song);
+        this.handleStreamFailure(song, token);
+      } else if (this.audioEl.readyState < 2 && this.audioEl.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
+        this.markTrackFailed(song);
+        this.handleStreamFailure(song, token);
+      }
+    }, STREAM_LOAD_TIMEOUT_MS);
+  }
+
+  private markTrackFailed(song: Song, resolvedVideoId?: string): void {
+    const key = getTrackCacheKey(song);
+    const prev = this.resolvedCache.get(key);
+    this.resolvedCache.set(key, {
+      status: 'failed',
+      streamUrl: null,
+      resolvedVideoId: resolvedVideoId || prev?.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined),
+      resolvedAt: Date.now(),
+    });
+  }
+
+  private handleStreamFailure(song: Song, token: number): void {
+    if (token !== this.playToken || !this.isPlaying) return;
+    if (this.fallbackAttemptedToken === token) {
+      this.advancePastFailedTrack(song);
+      return;
+    }
+    this.fallbackAttemptedToken = token;
+
+    const cached = this.resolvedCache.get(getTrackCacheKey(song));
+    const ytVid = cached?.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
+    if (ytVid) {
+      void this.playWithYouTubePlayer(song, this.positionSec, token, ytVid);
+      return;
+    }
+    this.advancePastFailedTrack(song);
+  }
+
+  private advancePastFailedTrack(song: Song): void {
+    if (this.handledEndedToken === this.playToken) return;
+    this.handledEndedToken = this.playToken;
+    this.isPlaying = false;
+    this.setBuffering(false);
+    this.onError?.(`No se pudo reproducir "${song.title}". Saltando a la siguiente…`);
+    this.onTrackEnded?.();
   }
 
   private initWorkerClock(): void {
@@ -385,7 +526,6 @@ export class ConvxAudioEngine {
         // fallback below
       }
     }
-    // Fallback interval if Blob Worker blocked
     this.fallbackInterval = window.setInterval(() => this.onBackgroundTick(), 400);
   }
 
@@ -399,8 +539,10 @@ export class ConvxAudioEngine {
 
   private handleVisibilityChange = (): void => {
     if (!this.isPlaying) return;
+    this.ensureAudioSessionPlayback();
+
     if (this.activePipeline === 'yt') {
-      this.startYtKeepAlive();
+      this.startKeepAliveOnSingleAudio();
       const ensureYtPlaying = () => {
         if (!this.isPlaying || this.isUserPausing || this.activePipeline !== 'yt') return;
         if (this.ytPlayerReady && this.ytPlayer) {
@@ -417,24 +559,28 @@ export class ConvxAudioEngine {
         }
       };
       ensureYtPlaying();
-      window.setTimeout(ensureYtPlaying, 160);
-      window.setTimeout(ensureYtPlaying, 700);
+      this.visibilityTimers.push(window.setTimeout(ensureYtPlaying, 160));
+      this.visibilityTimers.push(window.setTimeout(ensureYtPlaying, 700));
       return;
     }
+
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
-    const activeEl = this.getActiveAudioElement();
-    if (activeEl && activeEl.src) {
-      if (activeEl.ended) {
-        this.handleDeckFinished();
+
+    if (!this.keepAliveActive && this.audioEl.src) {
+      if (this.audioEl.ended) {
+        this.handleAudioEnded();
         return;
       }
-      if (activeEl.paused) {
-        activeEl.play().catch(() => {});
+      if (this.audioEl.paused && !this.isUserPausing) {
+        this.audioEl.play().catch(() => {});
       } else {
-        this.positionSec = activeEl.currentTime || this.positionSec;
-        const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : undefined;
+        this.positionSec = this.audioEl.currentTime || this.positionSec;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : undefined;
         this.onTimeUpdate?.(this.positionSec, dur);
       }
     }
@@ -480,7 +626,7 @@ export class ConvxAudioEngine {
   public updateMediaSessionMetadata(song: Song | null, playing: boolean): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
-    ms.playbackState = playing ? 'playing' : 'paused';
+    ms.playbackState = song ? (playing ? 'playing' : 'paused') : 'none';
     if (!song) return;
 
     let artHref = song.artworkUrl || '/pwa-512x512.png';
@@ -496,6 +642,7 @@ export class ConvxAudioEngine {
         artist: song.artist,
         album: song.album || 'NGAF',
         artwork: [
+          { src: artHref, sizes: '96x96', type: 'image/jpeg' },
           { src: artHref, sizes: '192x192', type: 'image/jpeg' },
           { src: artHref, sizes: '512x512', type: 'image/jpeg' },
         ],
@@ -520,144 +667,126 @@ export class ConvxAudioEngine {
     }
   }
 
-  private shouldUseHwPipeline(): boolean {
-    if (this.dsp.backgroundSafeAudio || this.dsp.bitPerfect) return true;
-    const dspNeeded = this.dsp.eqEnabled || this.dsp.spatialEnabled;
-    return !dspNeeded;
-  }
+  /**
+   * Lazily initializes WebAudio DSP graph ONLY when EQ/Spatial is actively enabled and
+   * direct hardware bypass is NOT requested. Preserves native <audio> bypass on mobile.
+   */
+  private ensureDspGraph(attachMediaElement: boolean): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
 
-  private ensureDspGraph(): AudioContext {
-    if (this.ctx && this.dspDecks) return this.ctx;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioCtx();
+      ctx.onstatechange = () => {
+        if (this.isPlaying && ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      };
 
-    ctx.onstatechange = () => {
-      if (this.isPlaying && ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
+      const inputBus = ctx.createGain();
+      const preampNode = ctx.createGain();
+
+      const eqNodes = EQ_FREQUENCIES.map((freq) => {
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'peaking';
+        filter.frequency.value = freq;
+        filter.Q.value = 1.41;
+        filter.gain.value = 0;
+        return filter;
+      });
+
+      const spatialDryGain = ctx.createGain();
+      const spatialWetGain = ctx.createGain();
+      const splitter = ctx.createChannelSplitter(2);
+      const merger = ctx.createChannelMerger(2);
+      const delayL = ctx.createDelay(0.05);
+      const delayR = ctx.createDelay(0.05);
+      delayL.delayTime.value = 0.00065;
+      delayR.delayTime.value = 0.00095;
+
+      const sideInvL = ctx.createGain();
+      sideInvL.gain.value = -0.32;
+      const sideInvR = ctx.createGain();
+      sideInvR.gain.value = -0.32;
+
+      const masterGain = ctx.createGain();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.78;
+
+      inputBus.connect(preampNode);
+      let head: AudioNode = preampNode;
+      for (const node of eqNodes) {
+        head.connect(node);
+        head = node;
       }
-    };
 
-    const inputBus = ctx.createGain();
-    const preampNode = ctx.createGain();
+      head.connect(spatialDryGain);
+      spatialDryGain.connect(masterGain);
 
-    const eqNodes = EQ_FREQUENCIES.map((freq) => {
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'peaking';
-      filter.frequency.value = freq;
-      filter.Q.value = 1.41;
-      filter.gain.value = 0;
-      return filter;
-    });
+      head.connect(splitter);
+      splitter.connect(delayL, 0);
+      splitter.connect(delayR, 1);
+      delayL.connect(sideInvL);
+      delayR.connect(sideInvR);
+      splitter.connect(merger, 0, 0);
+      splitter.connect(merger, 1, 1);
+      sideInvR.connect(merger, 0, 0);
+      sideInvL.connect(merger, 0, 1);
+      merger.connect(spatialWetGain);
+      spatialWetGain.connect(masterGain);
 
-    const spatialDryGain = ctx.createGain();
-    const spatialWetGain = ctx.createGain();
-    const splitter = ctx.createChannelSplitter(2);
-    const merger = ctx.createChannelMerger(2);
-    const delayL = ctx.createDelay(0.05);
-    const delayR = ctx.createDelay(0.05);
-    delayL.delayTime.value = 0.00065;
-    delayR.delayTime.value = 0.00095;
+      masterGain.connect(analyser);
+      analyser.connect(ctx.destination);
 
-    const sideInvL = ctx.createGain();
-    sideInvL.gain.value = -0.32;
-    const sideInvR = ctx.createGain();
-    sideInvR.gain.value = -0.32;
-
-    const masterGain = ctx.createGain();
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 128;
-    analyser.smoothingTimeConstant = 0.78;
-
-    inputBus.connect(preampNode);
-    let head: AudioNode = preampNode;
-    for (const node of eqNodes) {
-      head.connect(node);
-      head = node;
+      this.ctx = ctx;
+      this.inputBus = inputBus;
+      this.preampNode = preampNode;
+      this.eqNodes = eqNodes;
+      this.spatialDryGain = spatialDryGain;
+      this.spatialWetGain = spatialWetGain;
+      this.splitter = splitter;
+      this.merger = merger;
+      this.crossfeedDelayL = delayL;
+      this.crossfeedDelayR = delayR;
+      this.masterGain = masterGain;
+      this.analyser = analyser;
     }
 
-    head.connect(spatialDryGain);
-    spatialDryGain.connect(masterGain);
-
-    head.connect(splitter);
-    splitter.connect(delayL, 0);
-    splitter.connect(delayR, 1);
-    delayL.connect(sideInvL);
-    delayR.connect(sideInvR);
-    splitter.connect(merger, 0, 0);
-    splitter.connect(merger, 1, 1);
-    sideInvR.connect(merger, 0, 0);
-    sideInvL.connect(merger, 0, 1);
-    merger.connect(spatialWetGain);
-    spatialWetGain.connect(masterGain);
-
-    masterGain.connect(analyser);
-    analyser.connect(ctx.destination);
-
-    const deckA = this.createAudioElement('dsp', 'A');
-    const deckB = this.createAudioElement('dsp', 'B');
-    const srcA = ctx.createMediaElementSource(deckA);
-    const srcB = ctx.createMediaElementSource(deckB);
-    srcA.connect(inputBus);
-    srcB.connect(inputBus);
-
-    this.ctx = ctx;
-    this.inputBus = inputBus;
-    this.preampNode = preampNode;
-    this.eqNodes = eqNodes;
-    this.spatialDryGain = spatialDryGain;
-    this.spatialWetGain = spatialWetGain;
-    this.splitter = splitter;
-    this.merger = merger;
-    this.crossfeedDelayL = delayL;
-    this.crossfeedDelayR = delayR;
-    this.masterGain = masterGain;
-    this.analyser = analyser;
-    this.dspDecks = { A: deckA, B: deckB };
-    this.dspSources = { A: srcA, B: srcB };
+    if (attachMediaElement && !this.mediaSource && this.inputBus) {
+      this.mediaSource = this.ctx.createMediaElementSource(this.audioEl);
+      this.mediaSource.connect(this.inputBus);
+    }
 
     this.applyDsp(this.dsp);
-    return ctx;
-  }
-
-  private getDecks(pipeline: 'hw' | 'dsp' = this.activePipeline === 'dsp' ? 'dsp' : 'hw'): Record<DeckSlot, HTMLAudioElement> {
-    if (pipeline === 'dsp' && this.dspDecks) return this.dspDecks;
-    return this.hwDecks;
-  }
-
-  private getActiveAudioElement(): HTMLAudioElement {
-    return this.getDecks()[this.activeSlot];
-  }
-
-  private getStandbySlot(): DeckSlot {
-    return this.activeSlot === 'A' ? 'B' : 'A';
-  }
-
-  private getStandbyAudioElement(): HTMLAudioElement {
-    return this.getDecks()[this.getStandbySlot()];
+    return this.ctx;
   }
 
   public applyDsp(next: DspConfig): void {
     this.dsp = next;
+    const directBypass = this.shouldUseDirectBypass();
 
-    // Update HW deck volume / rate directly
-    for (const slot of ['A', 'B'] as DeckSlot[]) {
-      if (!this.crossfadeInProgress) {
-        this.hwDecks[slot].volume = slot === this.activeSlot ? Math.max(0, Math.min(1, next.volume)) : 0;
+    if (!this.keepAliveActive) {
+      // If MediaElementSource is wired, volume is handled by masterGain unless bypassed;
+      // when NOT wired (`mediaSource === null`), <audio> runs 100% natively in hardware bypass.
+      this.audioEl.volume = this.mediaSource ? 1 : clamp01(next.volume);
+      this.audioEl.playbackRate = next.playbackRate;
+    }
+
+    // Lazily wire WebAudio DSP only if user turns EQ/Spatial ON without direct bypass
+    if (!directBypass && this.activePipeline !== 'yt' && !this.mediaSource && this.currentSong && buildSongStreamUrl(this.currentSong)) {
+      const ctx = this.ensureDspGraph(true);
+      this.activePipeline = 'dsp';
+      if (this.isPlaying && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
       }
-      this.hwDecks[slot].playbackRate = next.playbackRate;
-      if (this.dspDecks) {
-        if (!this.crossfadeInProgress) {
-          this.dspDecks[slot].volume = slot === this.activeSlot ? 1 : 0;
-        }
-        this.dspDecks[slot].playbackRate = next.playbackRate;
-      }
+      this.audioEl.volume = 1;
     }
 
     if (this.ytPlayer && this.ytPlayerReady && this.activePipeline === 'yt') {
       try {
-        this.ytPlayer.setVolume(Math.round(Math.max(0, Math.min(1, next.volume)) * 100));
+        this.ytPlayer.setVolume(Math.round(clamp01(next.volume) * 100));
         this.ytPlayer.setPlaybackRate(clampYtPlaybackRate(next.playbackRate));
       } catch {
         // ignore transient YT player state errors
@@ -669,11 +798,10 @@ export class ConvxAudioEngine {
     }
 
     const now = this.ctx.currentTime;
-    const bypassAll = next.bitPerfect || next.backgroundSafeAudio;
+    this.masterGain.gain.setTargetAtTime(clamp01(next.volume), now, 0.02);
 
-    this.masterGain.gain.setTargetAtTime(Math.max(0, Math.min(1, next.volume)), now, 0.02);
-
-    if (bypassAll || !next.eqEnabled) {
+    // Direct unity bypass whenever EQ is turned off or backgroundSafeAudio/bitPerfect is enabled
+    if (directBypass || !next.eqEnabled) {
       this.preampNode.gain.setTargetAtTime(1.0, now, 0.02);
       for (const node of this.eqNodes) {
         node.gain.setTargetAtTime(0, now, 0.02);
@@ -693,7 +821,7 @@ export class ConvxAudioEngine {
       });
     }
 
-    if (bypassAll || !next.spatialEnabled) {
+    if (directBypass || !next.spatialEnabled) {
       this.spatialDryGain.gain.setTargetAtTime(1.0, now, 0.03);
       this.spatialWetGain.gain.setTargetAtTime(0.0, now, 0.03);
     } else {
@@ -702,233 +830,187 @@ export class ConvxAudioEngine {
     }
   }
 
-  private cacheStreamMode(streamUrl: string, mode: StreamMode, resolvedVideoId?: string): void {
-    this.streamModeCache.set(streamUrl, mode);
-    if (resolvedVideoId && isValidYouTubeVideoId(resolvedVideoId)) {
-      this.resolvedVideoIdCache.set(streamUrl, resolvedVideoId);
+  private getFreshResolved(song: Song): ResolvedTrackEntry | null {
+    const key = getTrackCacheKey(song);
+    const entry = this.resolvedCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.resolvedAt > RESOLVE_CACHE_TTL_MS) {
+      this.resolvedCache.delete(key);
+      return null;
     }
-    if (this.streamModeCache.size > 200) {
-      const first = this.streamModeCache.keys().next().value;
-      if (first) {
-        this.streamModeCache.delete(first);
-        this.resolvedVideoIdCache.delete(first);
-      }
-    }
+    return entry;
   }
 
-  private async probeStreamMode(
-    song: Song,
-    streamUrl: string,
-    externalSignal?: AbortSignal,
-  ): Promise<{ mode: StreamMode; resolvedVideoId?: string }> {
-    if (song.localObjectUrl || song.streamUrl) return { mode: 'full' };
-    if (this.preloadedBlobs.has(streamUrl)) return { mode: 'full', resolvedVideoId: song.videoId };
-    const cached = this.streamModeCache.get(streamUrl);
-    if (cached) {
-      return {
-        mode: cached,
-        resolvedVideoId: this.resolvedVideoIdCache.get(streamUrl) || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined),
+  private resolveTrackInBackground(song: Song): Promise<ResolvedTrackEntry> {
+    if (song.localObjectUrl) {
+      return Promise.resolve({
+        status: 'ready',
+        streamUrl: song.localObjectUrl,
+        resolvedAt: Date.now(),
+      });
+    }
+    if (song.streamUrl) {
+      return Promise.resolve({
+        status: 'ready',
+        streamUrl: song.streamUrl,
+        resolvedAt: Date.now(),
+      });
+    }
+
+    const existing = this.getFreshResolved(song);
+    if (existing && existing.status !== 'failed') {
+      return Promise.resolve(existing);
+    }
+
+    const key = getTrackCacheKey(song);
+    const inflight = this.inFlightResolves.get(key);
+    if (inflight) return inflight;
+
+    const resolveUrl = buildSongResolveUrl(song);
+    if (!resolveUrl) {
+      const fb: ResolvedTrackEntry = {
+        status: 'failed',
+        streamUrl: null,
+        resolvedAt: Date.now(),
       };
+      this.resolvedCache.set(key, fb);
+      return Promise.resolve(fb);
     }
 
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 6500);
-    const onAbort = () => ctrl.abort();
-    externalSignal?.addEventListener('abort', onAbort, { once: true });
+    this.resolveAbortControllers.add(ctrl);
+    const timer = window.setTimeout(() => ctrl.abort(), RESOLVE_TIMEOUT_MS);
 
-    try {
-      const res = await fetch(apiUrl('/api/music/prepare'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tracks: [
-            {
-              videoId: song.videoId,
-              title: song.title,
-              artist: song.artist,
-              durationSec: song.durationSec,
-            },
-          ],
-        }),
-        signal: ctrl.signal,
-      });
+    const work = (async (): Promise<ResolvedTrackEntry> => {
+      try {
+        const res = await fetch(resolveUrl, { signal: ctrl.signal });
+        if (!res.ok) {
+          // Render returned 403 / 502 / 404 / 5xx -> fail cleanly to fallback provider
+          const failedEntry: ResolvedTrackEntry = {
+            status: 'failed',
+            streamUrl: null,
+            resolvedVideoId: isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined,
+            resolvedAt: Date.now(),
+          };
+          this.resolvedCache.set(key, failedEntry);
+          return failedEntry;
+        }
 
-      if (!res.ok) {
-        const fbVid = isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined;
-        this.cacheStreamMode(streamUrl, 'preview-or-none', fbVid);
-        return { mode: 'preview-or-none', resolvedVideoId: fbVid };
+        const data = (await res.json()) as {
+          ok?: boolean;
+          ready?: boolean;
+          streamUrl?: string;
+          url?: string;
+          videoId?: string;
+          resolvedVideoId?: string;
+          id?: string;
+        };
+
+        const resolvedVid = [data.resolvedVideoId, data.videoId, data.id, song.videoId].find((v) =>
+          isValidYouTubeVideoId(v),
+        );
+
+        if (data.ready === false || data.ok === false) {
+          const ytEntry: ResolvedTrackEntry = {
+            status: 'yt-fallback',
+            streamUrl: null,
+            resolvedVideoId: resolvedVid,
+            resolvedAt: Date.now(),
+          };
+          this.resolvedCache.set(key, ytEntry);
+          if (resolvedVid) {
+            loadYouTubeIframeApi().catch(() => {});
+          }
+          return ytEntry;
+        }
+
+        const rawUrl = (data.streamUrl || data.url || '').trim();
+        const streamUrl = rawUrl
+          ? apiUrl(rawUrl)
+          : buildSongStreamUrl(song, resolvedVid);
+
+        const readyEntry: ResolvedTrackEntry = {
+          status: streamUrl ? 'ready' : 'failed',
+          streamUrl,
+          resolvedVideoId: resolvedVid,
+          resolvedAt: Date.now(),
+        };
+        this.resolvedCache.set(key, readyEntry);
+        if (this.resolvedCache.size > 200) {
+          const oldest = this.resolvedCache.keys().next().value;
+          if (oldest) this.resolvedCache.delete(oldest);
+        }
+        return readyEntry;
+      } catch {
+        // Network error or timeout on /api/resolve
+        const failedEntry: ResolvedTrackEntry = {
+          status: 'failed',
+          streamUrl: null,
+          resolvedVideoId: isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined,
+          resolvedAt: Date.now(),
+        };
+        this.resolvedCache.set(key, failedEntry);
+        return failedEntry;
+      } finally {
+        window.clearTimeout(timer);
+        this.resolveAbortControllers.delete(ctrl);
+        this.inFlightResolves.delete(key);
       }
-      const data = (await res.json()) as {
-        prepared?: Array<{ videoId?: string; resolvedVideoId?: string; ready?: boolean; isPreview?: boolean }>;
-      };
-      const entry =
-        data.prepared?.find((p) => p?.videoId === song.videoId) ?? data.prepared?.[0];
-      const resolvedVid = isValidYouTubeVideoId(entry?.resolvedVideoId)
-        ? entry.resolvedVideoId
-        : isValidYouTubeVideoId(song.videoId)
-          ? song.videoId
-          : undefined;
-      const mode: StreamMode = entry?.ready && !entry.isPreview ? 'full' : 'preview-or-none';
-      this.cacheStreamMode(streamUrl, mode, resolvedVid);
-      return { mode, resolvedVideoId: resolvedVid };
-    } catch {
-      const fbVid = isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined;
-      return { mode: 'preview-or-none', resolvedVideoId: fbVid };
-    } finally {
-      window.clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onAbort);
-    }
+    })();
+
+    this.inFlightResolves.set(key, work);
+    return work;
   }
 
   /**
-   * Preloads the next song into RAM as a Blob URL (and standby <audio> deck on desktop)
-   * when a verified full server audio stream exists, or pre-warms YouTube IFrame API otherwise.
+   * Preloads the next 2 tracks in queue via `/api/resolve?id=...` while current song plays,
+   * so `ended` can switch `audio.src` synchronously without awaiting `fetch()`.
    */
-  public preloadNext(nextSong: Song | null): void {
-    if (!nextSong) {
-      this.prefetchController?.abort();
-      this.prefetchController = null;
-      this.preloadedSong = null;
-      this.preloadedUrl = null;
-      return;
-    }
-    const url = buildSongStreamUrl(nextSong);
-    if (!url) {
-      this.preloadedSong = nextSong;
-      this.preloadedUrl = null;
-      return;
-    }
-    if (this.preloadedSong?.id === nextSong.id && this.preloadedUrl === url) {
-      return;
-    }
+  public preloadNext(nextSong: Song | null, secondNextSong: Song | null = null): void {
+    const queueList = [nextSong, secondNextSong].filter((s): s is Song => Boolean(s));
+    this.upcomingSongs = queueList;
 
-    this.preloadedSong = nextSong;
-    this.preloadedUrl = url;
-
-    if (!url.startsWith('blob:') && !url.startsWith('data:') && !this.preloadedBlobs.has(url)) {
-      this.prefetchController?.abort();
-      const ctrl = new AbortController();
-      this.prefetchController = ctrl;
-      void this.prefetchStreamToBlob(nextSong, url, ctrl.signal);
-    } else if (!this.dsp.backgroundSafeAudio && (this.preloadedBlobs.has(url) || !isValidYouTubeVideoId(nextSong.videoId))) {
-      this.warmStandbyDeck(url);
-    }
-  }
-
-  private warmStandbyDeck(streamUrl: string): void {
-    if (this.dsp.backgroundSafeAudio) return;
-    const standby = this.getStandbyAudioElement();
-    const cachedBlob = this.preloadedBlobs.get(streamUrl);
-    const deckSrc = cachedBlob || streamUrl;
-    if (standby.getAttribute('data-convx-url') !== streamUrl) {
-      standby.pause();
-      standby.setAttribute('data-convx-url', streamUrl);
-      standby.src = deckSrc;
-      standby.preload = 'auto';
-      standby.volume = 0;
-      standby.load();
-    }
-  }
-
-  private async prefetchStreamToBlob(song: Song, streamUrl: string, signal: AbortSignal): Promise<void> {
-    try {
-      const { mode, resolvedVideoId } = await this.probeStreamMode(song, streamUrl, signal);
-      if (signal.aborted) return;
-
-      if (mode !== 'full') {
-        if (isValidYouTubeVideoId(resolvedVideoId || song.videoId)) {
-          loadYouTubeIframeApi().catch(() => {});
-        }
-        return;
+    for (const candidate of queueList) {
+      if (!candidate.localObjectUrl && !candidate.streamUrl) {
+        void this.resolveTrackInBackground(candidate);
       }
-
-      this.warmStandbyDeck(streamUrl);
-
-      const res = await fetch(streamUrl, { signal });
-      if (!res.ok || signal.aborted) return;
-
-      const isPreviewHeader = res.headers.get('x-convx-preview') === '1';
-      if (isPreviewHeader) {
-        this.cacheStreamMode(streamUrl, 'preview-or-none');
-        return;
-      }
-
-      const ct = res.headers.get('content-type') || '';
-      if (ct.includes('text/html') || ct.includes('application/json')) return;
-
-      const blob = await res.blob();
-      if (signal.aborted || !blob || blob.size < 4096) return;
-
-      const blobUrl = URL.createObjectURL(blob);
-      this.preloadedBlobs.set(streamUrl, blobUrl);
-      this.prunePreloadedBlobs();
-
-      // If desktop standby deck is still waiting on this URL, upgrade its src to the instant RAM Blob
-      if (!this.dsp.backgroundSafeAudio && this.preloadedUrl === streamUrl) {
-        const standby = this.getStandbyAudioElement();
-        if (standby.getAttribute('data-convx-url') === streamUrl && standby.paused && standby.readyState < 3) {
-          standby.src = blobUrl;
-          standby.load();
-        }
-      }
-    } catch {
-      // Ignore abort or transient network errors; direct streamUrl remains fallback
     }
   }
 
-  private prunePreloadedBlobs(): void {
-    while (this.preloadedBlobs.size > 3) {
-      const oldest = this.preloadedBlobs.entries().next().value as [string, string] | undefined;
-      if (!oldest) break;
-      const [key, blobUrl] = oldest;
-      if (key === this.preloadedUrl || blobUrl === this.activeBlobInUse) {
-        // Re-insert at end so we don't evict active/next blob
-        this.preloadedBlobs.delete(key);
-        this.preloadedBlobs.set(key, blobUrl);
-        if (this.preloadedBlobs.size <= 3) break;
-        continue;
-      }
-      this.preloadedBlobs.delete(key);
-      URL.revokeObjectURL(blobUrl);
-    }
+  public setCrossfadeLookaheadSec(_sec: number): void {
+    // Single persistent <audio> mode swaps synchronously on `ended` for mobile background reliability
   }
 
-  public setCrossfadeLookaheadSec(sec: number): void {
-    this.crossfadeDurationSec = Math.max(0, sec);
-  }
-
-  private startYtKeepAlive(): void {
-    if (typeof Audio === 'undefined') return;
+  private startKeepAliveOnSingleAudio(): void {
     if (!this.ytKeepAliveUrl) {
       this.ytKeepAliveUrl = createSilentKeepAliveWavUrl();
     }
     if (!this.ytKeepAliveUrl) return;
-    if (!this.ytKeepAliveAudio) {
-      const ka = new Audio(this.ytKeepAliveUrl);
-      ka.loop = true;
-      ka.volume = 0.01;
-      ka.setAttribute('playsinline', '');
-      ka.setAttribute('webkit-playsinline', '');
-      this.ytKeepAliveAudio = ka;
+    this.keepAliveActive = true;
+    if (this.audioEl.getAttribute('data-convx-keepalive') !== '1') {
+      this.audioEl.setAttribute('data-convx-keepalive', '1');
+      this.audioEl.loop = true;
+      this.audioEl.volume = 0.01;
+      this.audioEl.src = this.ytKeepAliveUrl;
     }
-    if (this.ytKeepAliveAudio.paused) {
-      this.ytKeepAliveAudio.play().catch(() => {});
+    if (this.audioEl.paused) {
+      this.audioEl.play().catch(() => {});
     }
   }
 
-  private stopYtKeepAlive(): void {
-    if (this.ytAutoResumeTimer !== null) {
-      window.clearTimeout(this.ytAutoResumeTimer);
-      this.ytAutoResumeTimer = null;
-    }
-    if (this.ytKeepAliveAudio && !this.ytKeepAliveAudio.paused) {
-      this.ytKeepAliveAudio.pause();
+  private stopKeepAliveOnSingleAudio(): void {
+    if (!this.keepAliveActive && this.audioEl.getAttribute('data-convx-keepalive') !== '1') return;
+    this.keepAliveActive = false;
+    this.audioEl.removeAttribute('data-convx-keepalive');
+    this.audioEl.loop = false;
+    if (!this.audioEl.paused) {
+      this.audioEl.pause();
     }
   }
 
   private stopYouTubePlayer(): void {
     this.ytPendingPlay = null;
-    this.stopYtKeepAlive();
+    this.stopKeepAliveOnSingleAudio();
     if (this.ytPlayer && this.ytPlayerReady) {
       try {
         this.ytPlayer.pauseVideo();
@@ -938,59 +1020,52 @@ export class ConvxAudioEngine {
     }
   }
 
-  private async playViaAudioElement(
-    _song: Song,
+  private playUrlOnSingleAudio(
+    song: Song,
     streamUrl: string,
     startAtSec: number,
     crossfadeSec: number,
-    gen: number,
-  ): Promise<void> {
-    if (gen !== this.loadGen) return;
+    token: number,
+  ): void {
+    if (token !== this.playToken) return;
 
     this.stopYouTubePlayer();
-    const useHw = this.shouldUseHwPipeline();
-    if (!useHw) {
-      const ctx = this.ensureDspGraph();
+    this.keepAliveActive = false;
+    this.audioEl.removeAttribute('data-convx-keepalive');
+    this.audioEl.loop = false;
+    this.ensureAudioSessionPlayback();
+
+    const useBypass = this.shouldUseDirectBypass();
+    if (!useBypass) {
+      const ctx = this.ensureDspGraph(true);
       if (ctx.state === 'suspended') {
         ctx.resume().catch(() => {});
       }
-    }
-
-    const nextPipeline: 'hw' | 'dsp' = useHw ? 'hw' : 'dsp';
-    this.activePipeline = nextPipeline;
-
-    const decks = this.getDecks();
-    if (!this.dsp.backgroundSafeAudio) {
-      const standbySlot = this.getStandbySlot();
-      if (decks[standbySlot].getAttribute('data-convx-url') === streamUrl && decks[standbySlot].readyState >= 2) {
-        this.activeSlot = standbySlot;
-      }
-    }
-
-    this.pauseOtherDecks(nextPipeline, this.activeSlot);
-
-    const activeEl = this.getActiveAudioElement();
-    const cachedBlob = this.preloadedBlobs.get(streamUrl);
-    const targetSrc = cachedBlob || streamUrl;
-
-    if (activeEl.getAttribute('data-convx-url') !== streamUrl || (cachedBlob && activeEl.src !== cachedBlob)) {
-      this.setBuffering(!cachedBlob);
-      activeEl.setAttribute('data-convx-url', streamUrl);
-      this.activeBlobInUse = cachedBlob || null;
-      activeEl.src = targetSrc;
+      this.activePipeline = 'dsp';
+      this.audioEl.volume = 1;
     } else {
-      this.setBuffering(activeEl.readyState < 2);
+      this.activePipeline = this.mediaSource ? 'dsp' : 'hw';
+      this.audioEl.volume = this.mediaSource ? 1 : clamp01(this.dsp.volume);
     }
 
-    if (startAtSec > 0 || activeEl.currentTime > 0.2) {
+    if (this.audioEl.getAttribute('data-convx-url') !== streamUrl) {
+      this.setBuffering(true);
+      this.audioEl.setAttribute('data-convx-url', streamUrl);
+      this.audioEl.src = streamUrl;
+    } else {
+      this.setBuffering(this.audioEl.readyState < 2);
+    }
+
+    if (startAtSec > 0 || this.audioEl.currentTime > 0.2) {
       try {
-        activeEl.currentTime = this.positionSec;
+        this.audioEl.currentTime = Math.max(0, startAtSec);
       } catch {
         // ignore if metadata not loaded yet
       }
     }
-    activeEl.playbackRate = this.dsp.playbackRate;
-    activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
+
+    this.audioEl.playbackRate = this.dsp.playbackRate;
+    this.startStreamLoadWatchdog(song, token);
 
     if (crossfadeSec > 0 && this.activePipeline === 'dsp' && this.ctx && this.inputBus) {
       const now = this.ctx.currentTime;
@@ -999,36 +1074,42 @@ export class ConvxAudioEngine {
       this.inputBus.gain.linearRampToValueAtTime(1.0, now + Math.min(crossfadeSec, 4));
     }
 
-    await activeEl.play().catch((err) => {
-      console.warn('Audio play interrupted:', err);
+    void this.audioEl.play().catch(() => {
+      if (token === this.playToken && this.isPlaying) {
+        this.markTrackFailed(song);
+        this.handleStreamFailure(song, token);
+      }
     });
   }
 
-  private async playWithYouTubePlayer(song: Song, startAtSec: number, gen: number, overrideVideoId?: string): Promise<void> {
+  private async playWithYouTubePlayer(
+    song: Song,
+    startAtSec: number,
+    token: number,
+    overrideVideoId?: string,
+  ): Promise<void> {
     const targetVideoId = overrideVideoId || song.videoId;
     if (!isValidYouTubeVideoId(targetVideoId)) {
-      this.setBuffering(false);
-      this.onError?.(`No se encontró "${song.title}" en YouTube Music. Saltando…`);
-      this.handleYtFinished();
+      this.advancePastFailedTrack(song);
       return;
     }
-    if (gen !== this.loadGen || !this.isPlaying) return;
+    if (token !== this.playToken || !this.isPlaying) return;
 
-    this.pauseAllDecks();
+    this.clearStreamLoadTimer();
     this.activePipeline = 'yt';
     this.isUserPausing = false;
     this.ytAutoResumeCount = 0;
-    this.startYtKeepAlive();
+    this.startKeepAliveOnSingleAudio();
     this.setBuffering(true);
 
     try {
       const YT = await loadYouTubeIframeApi();
-      if (gen !== this.loadGen || !this.isPlaying) return;
+      if (token !== this.playToken || !this.isPlaying) return;
 
       if (this.ytPlayer && this.ytPlayerReady) {
         this.ytPendingPlay = null;
         this.ytPlayer.unMute?.();
-        this.ytPlayer.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
+        this.ytPlayer.setVolume(Math.round(clamp01(this.dsp.volume) * 100));
         this.ytPlayer.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
         this.ytPlayer.loadVideoById({
           videoId: targetVideoId,
@@ -1041,7 +1122,7 @@ export class ConvxAudioEngine {
       this.ytPendingPlay = {
         videoId: targetVideoId,
         startSec: Math.max(0, startAtSec),
-        gen,
+        token,
       };
 
       if (this.ytPlayer) {
@@ -1089,14 +1170,14 @@ export class ConvxAudioEngine {
             try {
               this.ytPlayer?.getIframe?.()?.setAttribute('allow', 'autoplay; encrypted-media');
               this.ytPlayer?.unMute?.();
-              this.ytPlayer?.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
+              this.ytPlayer?.setVolume(Math.round(clamp01(this.dsp.volume) * 100));
               this.ytPlayer?.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
             } catch {
               // ignore
             }
             const pending = this.ytPendingPlay;
             this.ytPendingPlay = null;
-            if (pending && pending.gen === this.loadGen && this.isPlaying && this.activePipeline === 'yt') {
+            if (pending && pending.token === this.playToken && this.isPlaying && this.activePipeline === 'yt') {
               try {
                 if (pending.videoId !== targetVideoId || pending.startSec > 0) {
                   this.ytPlayer?.loadVideoById({
@@ -1124,9 +1205,9 @@ export class ConvxAudioEngine {
             } else if (state === 1) {
               this.ytAutoResumeCount = 0;
               this.setBuffering(false);
-              this.startYtKeepAlive();
+              this.startKeepAliveOnSingleAudio();
               try {
-                this.ytPlayer?.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
+                this.ytPlayer?.setVolume(Math.round(clamp01(this.dsp.volume) * 100));
                 this.ytPlayer?.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
                 const cur = Number(this.ytPlayer?.getCurrentTime?.() || 0);
                 const ytDur = Number(this.ytPlayer?.getDuration?.() || 0);
@@ -1138,7 +1219,6 @@ export class ConvxAudioEngine {
                 // ignore
               }
             } else if (state === 2 && this.isPlaying && !this.isUserPausing) {
-              // OS / browser throttled or paused iframe while screen locked or tab backgrounded: auto-recover
               if (this.ytAutoResumeCount < 4) {
                 this.ytAutoResumeCount += 1;
                 if (this.ytAutoResumeTimer !== null) window.clearTimeout(this.ytAutoResumeTimer);
@@ -1146,7 +1226,7 @@ export class ConvxAudioEngine {
                   this.ytAutoResumeTimer = null;
                   if (this.isPlaying && !this.isUserPausing && this.activePipeline === 'yt') {
                     try {
-                      this.startYtKeepAlive();
+                      this.startKeepAliveOnSingleAudio();
                       this.ytPlayer?.playVideo();
                     } catch {
                       // ignore
@@ -1166,123 +1246,92 @@ export class ConvxAudioEngine {
           },
           onError: () => {
             if (this.activePipeline !== 'yt' || !this.isPlaying || !this.currentSong) return;
-            this.setBuffering(false);
-            const fallbackUrl = buildSongStreamUrl(this.currentSong);
-            if (fallbackUrl && this.streamModeCache.get(fallbackUrl) === 'full') {
-              void this.playViaAudioElement(this.currentSong, fallbackUrl, this.positionSec, 0, this.loadGen);
-            } else {
-              this.onError?.(`No se pudo reproducir "${this.currentSong.title}" desde YouTube Music. Saltando…`);
-              this.handleYtFinished();
-            }
+            this.advancePastFailedTrack(this.currentSong);
           },
         },
       });
     } catch {
-      if (gen !== this.loadGen || !this.isPlaying) return;
-      const fallbackUrl = buildSongStreamUrl(song);
-      if (fallbackUrl && this.streamModeCache.get(fallbackUrl) === 'full') {
-        await this.playViaAudioElement(song, fallbackUrl, startAtSec, 0, gen);
-      } else {
-        this.setBuffering(false);
-        this.onError?.(`No se pudo cargar YouTube Music para "${song.title}". Saltando…`);
-        this.handleYtFinished();
-      }
+      if (token !== this.playToken || !this.isPlaying) return;
+      this.advancePastFailedTrack(song);
     }
   }
 
   private handleYtFinished(): void {
-    if (this.ytEndedForGen === this.loadGen) return;
-    this.ytEndedForGen = this.loadGen;
+    if (this.handledEndedToken === this.playToken || this.isAdvancing) return;
+    this.handledEndedToken = this.playToken;
     this.isPlaying = false;
     this.setBuffering(false);
     this.onTrackEnded?.();
   }
 
   public async loadAndPlay(song: Song, startAtSec = 0, crossfadeSec = 0): Promise<void> {
-    this.stopSynthTimer();
-    this.crossfadeInProgress = false;
-    const gen = ++this.loadGen;
+    this.clearTrackTimers();
+    const token = ++this.playToken;
+    this.handledEndedToken = -1;
+    this.fallbackAttemptedToken = -1;
+    this.isUserPausing = false;
+    this.isAdvancing = false;
 
-    const streamUrl = buildSongStreamUrl(song);
     this.currentSong = song;
     this.positionSec = Math.max(0, startAtSec);
     this.stepIndex = Math.floor(this.positionSec * 2);
     this.isPlaying = true;
     this.lastTickMs = performance.now();
+
+    this.ensureAudioSessionPlayback();
     this.updateMediaSessionMetadata(song, true);
 
-    if (streamUrl) {
-      // Local files, offline blobs, and custom explicit stream URLs always play on <audio>
-      if (song.localObjectUrl || song.streamUrl) {
-        await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
-      } else {
-        const cachedMode = this.preloadedBlobs.has(streamUrl)
-          ? 'full'
-          : this.streamModeCache.get(streamUrl);
-        const cachedVid = this.resolvedVideoIdCache.get(streamUrl);
+    const directUrl = song.localObjectUrl || song.streamUrl;
+    if (directUrl) {
+      this.playUrlOnSingleAudio(song, directUrl, startAtSec, crossfadeSec, token);
+      this.startClock();
+      return;
+    }
 
-        if (cachedMode === 'full') {
-          await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
-        } else if (cachedMode === 'preview-or-none') {
-          await this.playWithYouTubePlayer(song, startAtSec, gen, cachedVid);
+    const fallbackStreamUrl = buildSongStreamUrl(song);
+    if (fallbackStreamUrl) {
+      const cached = this.getFreshResolved(song);
+      if (cached) {
+        if (cached.status === 'ready' && cached.streamUrl) {
+          this.playUrlOnSingleAudio(song, cached.streamUrl, startAtSec, crossfadeSec, token);
         } else {
-          this.pauseAllDecks();
-          this.stopYouTubePlayer();
-          this.setBuffering(true);
-          const { mode, resolvedVideoId } = await this.probeStreamMode(song, streamUrl);
-          if (gen !== this.loadGen || !this.isPlaying) return;
-          if (mode === 'full') {
-            await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
-          } else {
-            await this.playWithYouTubePlayer(song, startAtSec, gen, resolvedVideoId);
-          }
+          const ytVid = cached.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
+          await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
+        }
+      } else {
+        this.setBuffering(true);
+        const resolved = await this.resolveTrackInBackground(song);
+        if (token !== this.playToken || !this.isPlaying) return;
+        if (resolved.status === 'ready' && resolved.streamUrl) {
+          this.playUrlOnSingleAudio(song, resolved.streamUrl, startAtSec, crossfadeSec, token);
+        } else {
+          const ytVid = resolved.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
+          await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
         }
       }
     } else {
       this.stopYouTubePlayer();
-      this.pauseAllDecks();
       this.activePipeline = 'dsp';
       this.setBuffering(false);
-      this.ensureDspGraph();
+      this.ensureDspGraph(false);
       if (this.ctx?.state === 'suspended') {
         await this.ctx.resume().catch(() => {});
       }
       this.startSynthSequencer(song);
     }
 
-    if (gen === this.loadGen) {
+    if (token === this.playToken) {
       this.startClock();
-    }
-  }
-
-  private pauseOtherDecks(keepPipeline: 'hw' | 'dsp', keepSlot: DeckSlot): void {
-    for (const slot of ['A', 'B'] as DeckSlot[]) {
-      if (keepPipeline !== 'hw' || keepSlot !== slot) {
-        if (!this.hwDecks[slot].paused) this.hwDecks[slot].pause();
-      }
-      if (this.dspDecks && (keepPipeline !== 'dsp' || keepSlot !== slot)) {
-        if (!this.dspDecks[slot].paused) this.dspDecks[slot].pause();
-      }
-    }
-  }
-
-  private pauseAllDecks(): void {
-    for (const el of [this.hwDecks.A, this.hwDecks.B]) {
-      if (!el.paused) el.pause();
-    }
-    if (this.dspDecks) {
-      for (const el of [this.dspDecks.A, this.dspDecks.B]) {
-        if (!el.paused) el.pause();
-      }
     }
   }
 
   public async pause(): Promise<void> {
     this.isUserPausing = true;
     this.isPlaying = false;
-    this.crossfadeInProgress = false;
-    this.stopSynthTimer();
-    this.pauseAllDecks();
+    this.clearTrackTimers();
+    if (!this.audioEl.paused) {
+      this.audioEl.pause();
+    }
     this.stopYouTubePlayer();
     this.stopClock();
     this.updateMediaSessionMetadata(this.currentSong, false);
@@ -1294,13 +1343,14 @@ export class ConvxAudioEngine {
     this.ytAutoResumeCount = 0;
     this.isPlaying = true;
     this.lastTickMs = performance.now();
+    this.ensureAudioSessionPlayback();
     this.updateMediaSessionMetadata(this.currentSong, true);
 
     if (this.activePipeline === 'yt') {
       if (this.ytPlayer && this.ytPlayerReady) {
-        this.startYtKeepAlive();
+        this.startKeepAliveOnSingleAudio();
         try {
-          this.ytPlayer.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
+          this.ytPlayer.setVolume(Math.round(clamp01(this.dsp.volume) * 100));
           this.ytPlayer.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
           this.ytPlayer.playVideo();
         } catch {
@@ -1318,12 +1368,11 @@ export class ConvxAudioEngine {
       if (this.activePipeline === 'dsp' && this.ctx?.state === 'suspended') {
         await this.ctx.resume().catch(() => {});
       }
-      const activeEl = this.getActiveAudioElement();
-      activeEl.playbackRate = this.dsp.playbackRate;
-      activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
-      await activeEl.play().catch(() => {});
+      this.audioEl.playbackRate = this.dsp.playbackRate;
+      this.audioEl.volume = this.mediaSource ? 1 : clamp01(this.dsp.volume);
+      await this.audioEl.play().catch(() => {});
     } else {
-      this.ensureDspGraph();
+      this.ensureDspGraph(false);
       if (this.ctx?.state === 'suspended') {
         await this.ctx.resume().catch(() => {});
       }
@@ -1354,16 +1403,15 @@ export class ConvxAudioEngine {
       return;
     }
 
-    const activeEl = this.getActiveAudioElement();
     const knownDur =
-      Number.isFinite(activeEl.duration) && activeEl.duration > 0
-        ? activeEl.duration
+      Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+        ? this.audioEl.duration
         : this.currentSong.durationSec;
     this.positionSec = Math.max(0, Math.min(knownDur, sec));
     this.stepIndex = Math.floor(this.positionSec * 2);
 
     if (buildSongStreamUrl(this.currentSong)) {
-      activeEl.currentTime = this.positionSec;
+      this.audioEl.currentTime = this.positionSec;
     }
     this.onTimeUpdate?.(this.positionSec, knownDur);
     this.syncMediaPositionState(knownDur);
@@ -1374,11 +1422,10 @@ export class ConvxAudioEngine {
       target.fill(0);
       return false;
     }
-    if (this.activePipeline === 'dsp' && this.analyser) {
+    if (this.activePipeline === 'dsp' && this.analyser && !this.shouldUseDirectBypass()) {
       this.analyser.getByteFrequencyData(target);
       return true;
     }
-    // Gentle musical spectrum animation when Hardware-Direct or YouTube pipeline is active
     const t = performance.now() / 180;
     for (let i = 0; i < target.length; i++) {
       const wave = 0.5 + 0.5 * Math.sin(t + i * 0.45) * Math.cos(t * 0.6 - i * 0.2);
@@ -1388,21 +1435,24 @@ export class ConvxAudioEngine {
   }
 
   public destroy(): void {
-    this.stopSynthTimer();
+    this.clearTrackTimers();
     this.stopClock();
-    this.prefetchController?.abort();
-    for (const blobUrl of this.preloadedBlobs.values()) {
-      URL.revokeObjectURL(blobUrl);
+    this.audioEventsAbort.abort();
+    for (const ctrl of this.resolveAbortControllers) {
+      ctrl.abort();
     }
-    this.preloadedBlobs.clear();
+    this.resolveAbortControllers.clear();
+    this.inFlightResolves.clear();
+
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
-    this.stopYtKeepAlive();
-    if (this.ytKeepAliveAudio) {
-      this.ytKeepAliveAudio.src = '';
-      this.ytKeepAliveAudio = null;
-    }
+
+    this.stopKeepAliveOnSingleAudio();
+    this.audioEl.pause();
+    this.audioEl.removeAttribute('data-convx-url');
+    this.audioEl.src = '';
+
     if (this.ytKeepAliveUrl) {
       URL.revokeObjectURL(this.ytKeepAliveUrl);
       this.ytKeepAliveUrl = null;
@@ -1432,21 +1482,13 @@ export class ConvxAudioEngine {
       window.clearInterval(this.fallbackInterval);
       this.fallbackInterval = null;
     }
-    for (const el of [this.hwDecks.A, this.hwDecks.B]) {
-      el.pause();
-      el.removeAttribute('data-convx-url');
-      el.src = '';
-    }
-    if (this.dspDecks) {
-      for (const el of [this.dspDecks.A, this.dspDecks.B]) {
-        el.pause();
-        el.removeAttribute('data-convx-url');
-        el.src = '';
+    if (this.mediaSource) {
+      try {
+        this.mediaSource.disconnect();
+      } catch {
+        // ignore
       }
-    }
-    if (this.dspSources) {
-      this.dspSources.A.disconnect();
-      this.dspSources.B.disconnect();
+      this.mediaSource = null;
     }
     if (this.splitter && this.merger && this.crossfeedDelayL && this.crossfeedDelayR) {
       this.splitter.disconnect();
@@ -1460,120 +1502,80 @@ export class ConvxAudioEngine {
   }
 
   /**
-   * Synchronously advances to the next track inside the native `ended` event.
-   *
-   * On mobile (`backgroundSafeAudio`), we reuse the exact same gesture-unlocked
-   * `<audio>` element (`activeEl`) with the RAM-cached Blob URL so iOS Safari and
-   * Android Chrome continue playback while locked without dropping OS audio focus.
+   * Synchronous `ended` handoff on the single persistent `<audio>` element.
+   * Zero `await`, zero `fetch()` inside `ended` — uses cached pre-resolved `/api/stream?id=...` URLs.
    */
-  private handleDeckFinished(): void {
-    this.crossfadeInProgress = false;
-    if (this.activePipeline === 'yt') {
-      this.handleYtFinished();
-      return;
-    }
-    const activeEl = this.getActiveAudioElement();
-    const candidate = this.preloadedSong;
-    const candidateUrl = this.preloadedUrl;
-    const candidateIsYtOnly =
-      candidate &&
-      candidateUrl &&
-      !candidate.localObjectUrl &&
-      !candidate.streamUrl &&
-      isValidYouTubeVideoId(candidate.videoId) &&
-      !this.preloadedBlobs.has(candidateUrl) &&
-      this.streamModeCache.get(candidateUrl) === 'preview-or-none';
+  private handleAudioEnded(): void {
+    if (this.handledEndedToken === this.playToken || this.isAdvancing) return;
+    this.handledEndedToken = this.playToken;
+    this.isAdvancing = true;
 
-    if (candidateIsYtOnly) {
-      this.isPlaying = false;
-      this.onTrackEnded?.();
-      return;
-    }
+    try {
+      this.clearTrackTimers();
+      const candidate = this.upcomingSongs[0] ?? null;
 
-    // Repeat-one synchronous loop on the same unlocked element
-    if (
-      candidate &&
-      candidateUrl &&
-      this.currentSong &&
-      candidate.id === this.currentSong.id &&
-      activeEl.getAttribute('data-convx-url') === candidateUrl
-    ) {
+      if (!candidate) {
+        this.isPlaying = false;
+        this.onTrackEnded?.();
+        return;
+      }
+
+      const cached = this.getFreshResolved(candidate);
+      if (cached && (cached.status === 'failed' || cached.status === 'yt-fallback')) {
+        // Next track requires YouTube fallback or skip — hand off cleanly
+        this.isPlaying = false;
+        this.onTrackEnded?.();
+        return;
+      }
+
+      const nextUrl =
+        candidate.localObjectUrl ||
+        candidate.streamUrl ||
+        (cached?.status === 'ready' ? cached.streamUrl : null) ||
+        buildSongStreamUrl(candidate, cached?.resolvedVideoId);
+
+      if (!nextUrl) {
+        this.isPlaying = false;
+        this.onTrackEnded?.();
+        return;
+      }
+
+      const nextToken = ++this.playToken;
+      this.handledEndedToken = -1;
+      this.fallbackAttemptedToken = -1;
+      this.isUserPausing = false;
+      this.currentSong = candidate;
       this.positionSec = 0;
       this.isPlaying = true;
       this.setBuffering(false);
-      activeEl.currentTime = 0;
-      activeEl.playbackRate = this.dsp.playbackRate;
-      activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
+
+      this.ensureAudioSessionPlayback();
+      this.keepAliveActive = false;
+      this.audioEl.removeAttribute('data-convx-keepalive');
+      this.audioEl.loop = false;
+      if (this.audioEl.getAttribute('data-convx-url') === nextUrl && this.audioEl.readyState >= 1) {
+        this.audioEl.currentTime = 0;
+      } else {
+        this.audioEl.setAttribute('data-convx-url', nextUrl);
+        this.audioEl.src = nextUrl;
+      }
+      this.audioEl.playbackRate = this.dsp.playbackRate;
+      this.audioEl.volume = this.mediaSource ? 1 : clamp01(this.dsp.volume);
+      this.startStreamLoadWatchdog(candidate, nextToken);
+
       this.updateMediaSessionMetadata(candidate, true);
-      activeEl.play().catch(() => {
-        this.onTrackEnded?.();
+      void this.audioEl.play().catch(() => {
+        if (nextToken === this.playToken && this.isPlaying) {
+          this.markTrackFailed(candidate, cached?.resolvedVideoId);
+          this.handleStreamFailure(candidate, nextToken);
+        }
       });
+
       this.onTimeUpdate?.(0, candidate.durationSec);
       this.onAutoAdvanced?.(candidate);
-      return;
+    } finally {
+      this.isAdvancing = false;
     }
-
-    if (candidate && candidateUrl) {
-      const cachedBlob = this.preloadedBlobs.get(candidateUrl);
-      const playableUrl = cachedBlob || candidateUrl;
-
-      // Mobile / lock-screen safe path: stay on the already-unlocked activeEl!
-      if (this.dsp.backgroundSafeAudio || this.activePipeline === 'hw') {
-        this.currentSong = candidate;
-        this.preloadedSong = null;
-        this.preloadedUrl = null;
-        this.positionSec = 0;
-        this.isPlaying = true;
-        this.setBuffering(!cachedBlob);
-        this.activeBlobInUse = cachedBlob || null;
-
-        this.updateMediaSessionMetadata(candidate, true);
-        activeEl.setAttribute('data-convx-url', candidateUrl);
-        activeEl.src = playableUrl;
-        activeEl.playbackRate = this.dsp.playbackRate;
-        activeEl.volume = this.activePipeline === 'hw' ? Math.max(0, Math.min(1, this.dsp.volume)) : 1;
-        activeEl.play().catch(() => {
-          this.onTrackEnded?.();
-        });
-
-        this.onTimeUpdate?.(0, candidate.durationSec);
-        this.onAutoAdvanced?.(candidate);
-        return;
-      }
-
-      // Desktop / DSP path: swap to pre-buffered standby deck
-      const standby = this.getStandbyAudioElement();
-      if (standby.getAttribute('data-convx-url') === candidateUrl && standby.readyState >= 1) {
-        const nextSlot = this.getStandbySlot();
-        this.activeSlot = nextSlot;
-        this.currentSong = candidate;
-        this.preloadedSong = null;
-        this.preloadedUrl = null;
-        this.positionSec = 0;
-        this.isPlaying = true;
-        this.setBuffering(false);
-        this.activeBlobInUse = cachedBlob || null;
-
-        if (standby.currentTime > 0.2) standby.currentTime = 0;
-        standby.playbackRate = this.dsp.playbackRate;
-        standby.volume = 1;
-
-        this.updateMediaSessionMetadata(candidate, true);
-        standby.play().catch(() => {
-          // Fall back to already-unlocked primary element
-          activeEl.setAttribute('data-convx-url', candidateUrl);
-          activeEl.src = playableUrl;
-          activeEl.play().catch(() => this.onTrackEnded?.());
-        });
-
-        this.onTimeUpdate?.(0, candidate.durationSec);
-        this.onAutoAdvanced?.(candidate);
-        return;
-      }
-    }
-
-    this.isPlaying = false;
-    this.onTrackEnded?.();
   }
 
   private onBackgroundTick(): void {
@@ -1601,53 +1603,25 @@ export class ConvxAudioEngine {
     }
 
     const streamUrl = buildSongStreamUrl(this.currentSong);
-    if (streamUrl) {
-      const activeEl = this.getActiveAudioElement();
-
-      // Missed-ended watchdog if OS suspended timer right at track completion
-      if (activeEl.ended) {
-        this.handleDeckFinished();
+    if (streamUrl && !this.keepAliveActive) {
+      if (this.audioEl.ended) {
+        this.handleAudioEnded();
         return;
       }
 
-      const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : this.currentSong.durationSec;
-      const cur = activeEl.currentTime || 0;
+      const dur =
+        Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+          ? this.audioEl.duration
+          : this.currentSong.durationSec;
+      const cur = this.audioEl.currentTime || 0;
       this.positionSec = cur;
-
-      // Dual-deck crossfade lookahead (desktop/DSP only; skipped in backgroundSafeAudio mobile mode)
-      if (
-        !this.dsp.backgroundSafeAudio &&
-        this.activePipeline === 'dsp' &&
-        this.crossfadeDurationSec > 0 &&
-        !this.crossfadeInProgress &&
-        dur > this.crossfadeDurationSec + 6 &&
-        dur - cur <= this.crossfadeDurationSec &&
-        this.preloadedSong &&
-        this.preloadedUrl
-      ) {
-        const standby = this.getStandbyAudioElement();
-        if (standby.getAttribute('data-convx-url') === this.preloadedUrl && standby.readyState >= 2) {
-          this.crossfadeInProgress = true;
-          standby.currentTime = 0;
-          standby.volume = 0.04;
-          standby.play().catch(() => {});
-        }
-      }
-
-      if (this.crossfadeInProgress && dur > 0 && !this.dsp.backgroundSafeAudio) {
-        const standby = this.getStandbyAudioElement();
-        const remaining = Math.max(0, dur - cur);
-        const progress = 1 - Math.min(1, remaining / Math.max(1, this.crossfadeDurationSec));
-        activeEl.volume = Math.max(0, 1 - progress);
-        standby.volume = Math.min(1, progress);
-      }
 
       this.onTimeUpdate?.(cur, dur);
       this.syncMediaPositionState(dur);
       return;
     }
 
-    // Synth track timing driven by Web Worker (survives background tabs too!)
+    // Synth fallback track timing driven by Web Worker
     const now = performance.now();
     const dt = (now - this.lastTickMs) / 1000;
     this.lastTickMs = now;

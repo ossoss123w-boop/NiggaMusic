@@ -37,7 +37,6 @@ import {
   fetchYtmExplore,
   fetchYtmHome,
   fetchYtmUpNext,
-  prepareUpcomingTracks,
   searchYtmCatalog,
   YtmExploreResponse,
   YtmHomeResponse,
@@ -906,28 +905,30 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs, tasteProfile]);
 
-  // Compute & aggressively preload the next track into RAM Blob + server cache
+  // Pre-resolve the next 2 upcoming tracks via /api/resolve?id=... before `ended`
   useEffect(() => {
     if (!currentSong || queue.length === 0) {
-      engineRef.current?.preloadNext(null);
+      engineRef.current?.preloadNext(null, null);
       return;
     }
 
     const rawNext = plannedNextIdx >= 0 ? queue[plannedNextIdx] : null;
     const nextCandidate = rawNext ? resolveEffectiveSong(rawNext) : null;
-    const afterNextRaw =
-      plannedNextIdx >= 0 && plannedNextIdx + 1 < queue.length ? queue[plannedNextIdx + 1] : null;
+
+    let afterNextRaw: Song | null = null;
+    if (repeat === 'one' && nextCandidate) {
+      afterNextRaw = rawNext;
+    } else if (plannedNextIdx >= 0) {
+      if (plannedNextIdx + 1 < queue.length) {
+        afterNextRaw = queue[plannedNextIdx + 1];
+      } else if (repeat === 'all' && queue.length > 1) {
+        afterNextRaw = queue[0];
+      }
+    }
     const afterNext = afterNextRaw ? resolveEffectiveSong(afterNextRaw) : null;
 
-    engineRef.current?.preloadNext(nextCandidate);
-
-    const prepareList = [nextCandidate, afterNext].filter(
-      (s): s is Song => Boolean(s && s.videoId && !s.localObjectUrl),
-    );
-    if (prepareList.length > 0) {
-      void prepareUpcomingTracks(prepareList);
-    }
-  }, [currentSong, queue, plannedNextIdx, resolveEffectiveSong]);
+    engineRef.current?.preloadNext(nextCandidate, afterNext);
+  }, [currentSong, queue, plannedNextIdx, repeat, resolveEffectiveSong]);
 
   // Handle synchronous background auto-advance triggered directly by AudioEngine deck handoff
   useEffect(() => {

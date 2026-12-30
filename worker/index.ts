@@ -3944,6 +3944,43 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
     }
   }
 
+  if (pathname === '/api/resolve' && request.method === 'GET') {
+    const id = (url.searchParams.get('id') || url.searchParams.get('videoId') || '').trim().slice(0, 32);
+    const title = (url.searchParams.get('title') || '').trim().slice(0, 140);
+    const artist = (url.searchParams.get('artist') || '').trim().slice(0, 140);
+    const durationSec = Number(url.searchParams.get('duration') || 0);
+
+    if (!id && !title) {
+      return jsonResponse(request, { ok: false, error: 'Missing track id' }, 400);
+    }
+
+    const [resolvedVideoId, target] = await Promise.all([
+      resolveYouTubeVideoId({ videoId: id, title, artist }).catch(() => ''),
+      resolveTrackStreamUrl({ videoId: id, title, artist, durationSec }).catch(() => null),
+    ]);
+
+    const effectiveId = resolvedVideoId || id;
+    if (target) {
+      return jsonResponse(request, {
+        ok: true,
+        id,
+        videoId: effectiveId,
+        resolvedVideoId: effectiveId,
+        ready: true,
+        streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
+        provider: target.provider,
+        isPreview: target.isPreview,
+      });
+    }
+
+    return jsonResponse(request, {
+      ok: false,
+      id,
+      resolvedVideoId: resolvedVideoId || undefined,
+      ready: false,
+    });
+  }
+
   if (pathname === '/api/music/prepare' && request.method === 'POST') {
     let body: { tracks?: Array<{ videoId?: string; title?: string; artist?: string; durationSec?: number }> } = {};
     try {
@@ -3963,11 +4000,13 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
           resolveYouTubeVideoId({ videoId, title, artist }).catch(() => ''),
           resolveTrackStreamUrl({ videoId, title, artist, durationSec }).catch(() => null),
         ]);
+        const effectiveId = resolvedVideoId || videoId;
         return target
           ? {
               videoId,
-              resolvedVideoId: resolvedVideoId || videoId,
+              resolvedVideoId: effectiveId,
               ready: true,
+              streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
               provider: target.provider,
               isPreview: target.isPreview,
             }
@@ -3981,8 +4020,8 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
     return jsonResponse(request, { prepared: results.filter(Boolean) });
   }
 
-  if (pathname === '/api/music/stream' && (request.method === 'GET' || request.method === 'HEAD')) {
-    const videoId = (url.searchParams.get('videoId') || '').trim().slice(0, 32);
+  if ((pathname === '/api/stream' || pathname === '/api/music/stream') && (request.method === 'GET' || request.method === 'HEAD')) {
+    const videoId = (url.searchParams.get('id') || url.searchParams.get('videoId') || '').trim().slice(0, 32);
     const title = (url.searchParams.get('title') || '').trim().slice(0, 140);
     const artist = (url.searchParams.get('artist') || '').trim().slice(0, 140);
     const durationSec = Number(url.searchParams.get('duration') || 0);
@@ -4086,6 +4125,12 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     workerRuntimeEnv = env;
     const url = new URL(request.url);
+    if (url.pathname === '/health') {
+      return new Response('ok', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
     if (url.pathname.startsWith('/api/')) {
       return handleApiRequest(request, url);
     }

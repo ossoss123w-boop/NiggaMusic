@@ -53,6 +53,11 @@ async function startServer() {
     next();
   });
 
+  // Instant health check for Render (no YouTube / yt-dlp calls)
+  app.get('/health', (_req, res) => {
+    res.status(200).type('text/plain').send('ok');
+  });
+
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, provider: 'ytm', timestamp: Date.now() });
@@ -268,6 +273,46 @@ async function startServer() {
     }
   });
 
+  // Resolve & pre-warm a single track for Render / background playback (/api/resolve?id=...)
+  app.get('/api/resolve', async (req, res) => {
+    const id = String(req.query.id || req.query.videoId || '').trim().slice(0, 32);
+    const title = String(req.query.title || '').trim().slice(0, 140);
+    const artist = String(req.query.artist || '').trim().slice(0, 140);
+    const durationSec = Number(req.query.duration || 0);
+
+    if (!id && !title) {
+      res.status(400).json({ ok: false, error: 'Missing track id' });
+      return;
+    }
+
+    const [resolvedVideoId, cached] = await Promise.all([
+      resolveYouTubeVideoId({ videoId: id, title, artist }).catch(() => ''),
+      resolveTrackAudio({ videoId: id, title, artist, durationSec }).catch(() => null),
+    ]);
+
+    const effectiveId = resolvedVideoId || id;
+    if (cached) {
+      res.json({
+        ok: true,
+        id,
+        videoId: effectiveId,
+        resolvedVideoId: effectiveId,
+        ready: true,
+        streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
+        provider: cached.provider,
+        isPreview: cached.isPreview,
+      });
+      return;
+    }
+
+    res.json({
+      ok: false,
+      id,
+      resolvedVideoId: resolvedVideoId || undefined,
+      ready: false,
+    });
+  });
+
   // Pre-warm upcoming tracks in server cache and resolve YouTube Music videoId
   app.post('/api/music/prepare', async (req, res) => {
     const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 3) : [];
@@ -282,11 +327,13 @@ async function startServer() {
           resolveYouTubeVideoId({ videoId, title, artist }).catch(() => ''),
           resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null),
         ]);
+        const effectiveId = resolvedVideoId || videoId;
         return cached
           ? {
               videoId,
-              resolvedVideoId: resolvedVideoId || videoId,
+              resolvedVideoId: effectiveId,
               ready: true,
+              streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
               provider: cached.provider,
               isPreview: cached.isPreview,
             }
@@ -300,9 +347,9 @@ async function startServer() {
     res.json({ prepared: results.filter(Boolean) });
   });
 
-  // HTTP Range-capable audio stream endpoint
-  app.get('/api/music/stream', async (req, res) => {
-    const videoId = String(req.query.videoId || '').trim().slice(0, 32);
+  // HTTP Range-capable audio stream endpoint (/api/stream?id=... and /api/music/stream?videoId=...)
+  app.get(['/api/stream', '/api/music/stream'], async (req, res) => {
+    const videoId = String(req.query.id || req.query.videoId || '').trim().slice(0, 32);
     const title = String(req.query.title || '').trim().slice(0, 140);
     const artist = String(req.query.artist || '').trim().slice(0, 140);
     const durationSec = Number(req.query.duration || 0);
