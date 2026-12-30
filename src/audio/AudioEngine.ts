@@ -72,9 +72,10 @@ declare global {
 }
 
 const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
-const RESOLVE_TIMEOUT_MS = 2500;
+const RESOLVE_TIMEOUT_MS = 5500;
 const STREAM_LOAD_TIMEOUT_MS = 6500;
-const FAST_START_BUDGET_MS = 400;
+const YT_STALL_TIMEOUT_MS = 6500;
+const FAST_START_BUDGET_MS = 450;
 const BACKEND_COOLDOWN_MS = 3 * 60 * 1000;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
@@ -250,6 +251,12 @@ export class ConvxAudioEngine {
   private ytAutoResumeTimer: number | null = null;
   private ytKeepAliveUrl: string | null = null;
   private keepAliveActive = false;
+  private ytCurrentVideoId: string | null = null;
+  private ytTriedVideoIds = new Set<string>();
+  private ytAlternativesCache = new Map<string, string[]>();
+  private ytStallTimer: number | null = null;
+  private ytRecoveryInFlight = false;
+  private ytHasStartedCurrentVideo = false;
 
   // Queue & resolution cache (next 2 songs pre-resolved before `ended`)
   private upcomingSongs: Song[] = [];
@@ -443,8 +450,16 @@ export class ConvxAudioEngine {
     }
   }
 
+  private clearYtStallTimer(): void {
+    if (this.ytStallTimer !== null) {
+      window.clearTimeout(this.ytStallTimer);
+      this.ytStallTimer = null;
+    }
+  }
+
   private clearTrackTimers(): void {
     this.clearStreamLoadTimer();
+    this.clearYtStallTimer();
     this.stopSynthTimer();
     if (this.ytAutoResumeTimer !== null) {
       window.clearTimeout(this.ytAutoResumeTimer);
@@ -1091,6 +1106,104 @@ export class ConvxAudioEngine {
     });
   }
 
+  private startYtStallWatchdog(song: Song, videoId: string, token: number): void {
+    this.clearYtStallTimer();
+    this.ytStallTimer = window.setTimeout(() => {
+      this.ytStallTimer = null;
+      if (
+        token !== this.playToken ||
+        !this.isPlaying ||
+        this.activePipeline !== 'yt' ||
+        this.ytHasStartedCurrentVideo
+      ) {
+        return;
+      }
+      void this.handleYouTubePlaybackFailure(song, videoId, token);
+    }, YT_STALL_TIMEOUT_MS);
+  }
+
+  private async fetchAlternativeVideoIds(song: Song, excludeIds: string[]): Promise<string[]> {
+    if (!song.title) return [];
+    const cacheKey = getTrackCacheKey(song);
+    const cached = this.ytAlternativesCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      return cached.filter((id) => !excludeIds.includes(id));
+    }
+    const params = new URLSearchParams({ title: song.title });
+    if (song.videoId) params.set('id', song.videoId);
+    if (song.artist) params.set('artist', song.artist);
+    if (song.durationSec) params.set('duration', String(Math.max(0, Math.round(song.durationSec))));
+    if (excludeIds.length > 0) params.set('exclude', excludeIds.join(','));
+
+    try {
+      const res = await fetch(apiUrl(`/api/ytm/alternatives?${params.toString()}`), {
+        signal: AbortSignal.timeout(2800),
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { videoIds?: string[] };
+      const list = (data.videoIds || []).filter((id) => isValidYouTubeVideoId(id));
+      if (list.length > 0) {
+        this.ytAlternativesCache.set(cacheKey, list);
+      }
+      return list.filter((id) => !excludeIds.includes(id));
+    } catch {
+      return [];
+    }
+  }
+
+  private async handleYouTubePlaybackFailure(song: Song, failedVideoId: string, token: number): Promise<void> {
+    if (token !== this.playToken || !this.isPlaying || this.activePipeline !== 'yt') return;
+    if (this.ytRecoveryInFlight) return;
+    this.ytRecoveryInFlight = true;
+    this.clearYtStallTimer();
+    if (isValidYouTubeVideoId(failedVideoId)) {
+      this.ytTriedVideoIds.add(failedVideoId);
+    }
+
+    try {
+      // 1) Check if background /api/resolve completed or finishes very quickly with a direct stream
+      const key = getTrackCacheKey(song);
+      let resolved = this.getFreshResolved(song);
+      if ((!resolved || resolved.status !== 'ready') && this.inFlightResolves.has(key)) {
+        const inflight = this.inFlightResolves.get(key)!;
+        resolved = await Promise.race([
+          inflight,
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+        ]);
+      }
+      if (token !== this.playToken || !this.isPlaying) return;
+      if (resolved && resolved.status === 'ready' && resolved.streamUrl) {
+        this.ytRecoveryInFlight = false;
+        this.playUrlOnSingleAudio(song, resolved.streamUrl, this.positionSec, 0, token);
+        return;
+      }
+
+      // 2) Try up to 3 alternative embeddable YouTube video IDs for the same song
+      if (this.ytTriedVideoIds.size < 4 && song.title) {
+        const alts = await this.fetchAlternativeVideoIds(song, [...this.ytTriedVideoIds]);
+        if (token !== this.playToken || !this.isPlaying) return;
+        const nextVid = alts.find((id) => !this.ytTriedVideoIds.has(id));
+        if (nextVid) {
+          this.resolvedCache.set(key, {
+            status: 'yt-fallback',
+            streamUrl: null,
+            resolvedVideoId: nextVid,
+            resolvedAt: Date.now(),
+          });
+          this.ytRecoveryInFlight = false;
+          await this.playWithYouTubePlayer(song, this.positionSec, token, nextVid);
+          return;
+        }
+      }
+    } finally {
+      this.ytRecoveryInFlight = false;
+    }
+
+    if (token === this.playToken && this.isPlaying) {
+      this.advancePastFailedTrack(song);
+    }
+  }
+
   private async playWithYouTubePlayer(
     song: Song,
     startAtSec: number,
@@ -1108,8 +1221,12 @@ export class ConvxAudioEngine {
     this.activePipeline = 'yt';
     this.isUserPausing = false;
     this.ytAutoResumeCount = 0;
+    this.ytCurrentVideoId = targetVideoId;
+    this.ytTriedVideoIds.add(targetVideoId);
+    this.ytHasStartedCurrentVideo = false;
     this.startKeepAliveOnSingleAudio();
     this.setBuffering(true);
+    this.startYtStallWatchdog(song, targetVideoId, token);
 
     try {
       const YT = await loadYouTubeIframeApi();
@@ -1213,6 +1330,8 @@ export class ConvxAudioEngine {
               this.setBuffering(true);
             } else if (state === 1) {
               this.ytAutoResumeCount = 0;
+              this.ytHasStartedCurrentVideo = true;
+              this.clearYtStallTimer();
               this.setBuffering(false);
               this.startKeepAliveOnSingleAudio();
               try {
@@ -1255,13 +1374,14 @@ export class ConvxAudioEngine {
           },
           onError: () => {
             if (this.activePipeline !== 'yt' || !this.isPlaying || !this.currentSong) return;
-            this.advancePastFailedTrack(this.currentSong);
+            const failedId = this.ytCurrentVideoId || this.currentSong.videoId || '';
+            void this.handleYouTubePlaybackFailure(this.currentSong, failedId, this.playToken);
           },
         },
       });
     } catch {
       if (token !== this.playToken || !this.isPlaying) return;
-      this.advancePastFailedTrack(song);
+      void this.handleYouTubePlaybackFailure(song, targetVideoId, token);
     }
   }
 
@@ -1280,6 +1400,10 @@ export class ConvxAudioEngine {
     this.fallbackAttemptedToken = -1;
     this.isUserPausing = false;
     this.isAdvancing = false;
+    this.ytCurrentVideoId = null;
+    this.ytTriedVideoIds.clear();
+    this.ytRecoveryInFlight = false;
+    this.ytHasStartedCurrentVideo = false;
 
     // Immediately halt any outgoing audio / YouTube playback so the old track
     // never keeps playing or leaking its timestamp while the new track loads,

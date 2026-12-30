@@ -15,6 +15,7 @@ import {
   getYtmSuggestions,
   getYtmUpNext,
   resolveTrackAudio,
+  resolveYouTubeAlternatives,
   resolveYouTubeVideoId,
   searchYtm,
 } from './server/musicProvider.ts';
@@ -314,6 +315,37 @@ async function startServer() {
       resolvedVideoId: resolvedVideoId || undefined,
       ready: false,
     });
+  });
+
+  // Alternative embeddable YouTube videoIds when a primary `- Topic` / official videoId fails in IFrame
+  app.get('/api/ytm/alternatives', async (req, res) => {
+    const id = String(req.query.id || req.query.videoId || '').trim().slice(0, 32);
+    const title = String(req.query.title || '').trim().slice(0, 140);
+    const artist = String(req.query.artist || '').trim().slice(0, 140);
+    const durationSec = Number(req.query.duration || 0);
+    const excludeRaw = String(req.query.exclude || '').trim().slice(0, 240);
+    const excludeIds = excludeRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^[a-zA-Z0-9_-]{11}$/.test(s));
+
+    if (!title) {
+      res.json({ videoIds: [] });
+      return;
+    }
+
+    try {
+      const videoIds = await resolveYouTubeAlternatives({
+        videoId: id,
+        title,
+        artist,
+        durationSec,
+        excludeIds,
+      });
+      res.json({ videoIds });
+    } catch {
+      res.json({ videoIds: [] });
+    }
   });
 
   // Pre-warm upcoming tracks in server cache and resolve YouTube Music videoId

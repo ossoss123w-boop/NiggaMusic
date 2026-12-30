@@ -79,9 +79,16 @@ async function ensureCacheDir(): Promise<void> {
   await fsp.mkdir(CACHE_DIR, { recursive: true });
 }
 
+function sanitizeEnvVal(raw?: string): string {
+  return (raw || '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+}
+
 export function getYt(): Promise<Innertube> {
   if (!ytClientPromise) {
-    const cookie = (process.env.YTM_COOKIE || process.env.YT_COOKIE || '').trim() || undefined;
+    const cookie = sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE) || undefined;
     ytClientPromise = Innertube.create({
       retrieve_player: false,
       generate_session_locally: true,
@@ -1879,9 +1886,9 @@ const FAILED_AUDIO_TTL_MS = 3 * 60 * 1000;
 export async function getPlayerYt(forceFresh = false): Promise<Innertube> {
   const stale = Date.now() - ytPlayerClientCreatedAt > 15 * 60 * 1000;
   if (!ytPlayerClientPromise || forceFresh || stale) {
-    const cookie = (process.env.YTM_COOKIE || process.env.YT_COOKIE || '').trim() || undefined;
-    const poToken = (process.env.YT_PO_TOKEN || '').trim() || undefined;
-    const visitorData = (process.env.YT_VISITOR_DATA || '').trim() || undefined;
+    const cookie = sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE) || undefined;
+    const poToken = sanitizeEnvVal(process.env.YT_PO_TOKEN) || undefined;
+    const visitorData = sanitizeEnvVal(process.env.YT_VISITOR_DATA) || undefined;
     ytPlayerClientCreatedAt = Date.now();
     ytPlayerClientPromise = Innertube.create({
       retrieve_player: true,
@@ -2005,7 +2012,7 @@ async function tryYtDlpAudio(videoId: string, key: string): Promise<CachedAudioM
 }
 
 async function fetchInnerTubeVisitorData(): Promise<string> {
-  const configured = (process.env.YT_VISITOR_DATA || '').trim();
+  const configured = sanitizeEnvVal(process.env.YT_VISITOR_DATA);
   if (configured) return configured;
   if (visitorDataCache && Date.now() - visitorDataCache.at < 30 * 60 * 1000) {
     return visitorDataCache.value;
@@ -2047,8 +2054,8 @@ async function tryInnerTubeRestPlayer(
   key: string,
 ): Promise<{ cached: CachedAudioMeta | null; loginBlocked: boolean }> {
   const visitorData = await fetchInnerTubeVisitorData();
-  const cookie = (process.env.YTM_COOKIE || process.env.YT_COOKIE || '').trim();
-  const poToken = (process.env.YT_PO_TOKEN || '').trim();
+  const cookie = sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE);
+  const poToken = sanitizeEnvVal(process.env.YT_PO_TOKEN);
   let loginBlocked = false;
 
   const clients: Array<{
@@ -2144,7 +2151,7 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
 
   const hasAuthHints = Boolean(
-    (process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN || '').trim(),
+    sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN),
   );
   if (!hasAuthHints && Date.now() < ytDirectBlockedUntil) {
     return null;
@@ -2153,7 +2160,7 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
   let sawLoginBlock = false;
 
   // When auth hints (cookies / PO token) are configured, try authenticated youtubei.js FIRST
-  // because it properly computes SAPISIDHASH for MWEB/WEB clients instead of wasting time on unauthenticated REST.
+  // because it properly computes SAPISIDHASH for TV/MWEB/WEB clients instead of wasting time on unauthenticated REST.
   if (!hasAuthHints) {
     const restResult = await tryInnerTubeRestPlayer(videoId, key);
     if (restResult.cached) {
@@ -2171,17 +2178,17 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
     try {
       const yt = await Promise.race([
         getPlayerYt(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5500)),
       ]);
       if (yt) {
         const ytClients = hasAuthHints
-          ? (['MWEB', 'WEB', 'ANDROID'] as const)
+          ? (['TV', 'MWEB', 'WEB', 'ANDROID'] as const)
           : (['ANDROID', 'ANDROID_VR'] as const);
         for (const client of ytClients) {
           try {
             const info = await Promise.race([
               yt.getBasicInfo(videoId, { client }),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2400)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3200)),
             ]);
             if (!info) continue;
             if (info.playability_status?.status !== 'OK') {
@@ -2531,6 +2538,90 @@ export function makeTrackCacheKey(videoId: string, title: string, artist: string
 }
 
 const resolvedVideoIdCache = new Map<string, { videoId: string; at: number }>();
+const alternativesCache = new Map<string, { ids: string[]; at: number }>();
+
+function stripBracketsForSearch(title: string): string {
+  return title
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function resolveYouTubeAlternatives(params: {
+  videoId?: string;
+  title: string;
+  artist: string;
+  durationSec?: number;
+  excludeIds?: string[];
+}): Promise<string[]> {
+  if (!params.title) return [];
+  const cleanArtist = splitArtists(params.artist)[0] || params.artist.trim();
+  const cleanTitle = stripBracketsForSearch(params.title) || params.title.trim();
+  const excludeSet = new Set<string>(
+    [params.videoId, ...(params.excludeIds || [])].filter((v): v is string => isValidVideoId(v || '')),
+  );
+
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+  const cached = alternativesCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) {
+    return cached.ids.filter((id) => !excludeSet.has(id)).slice(0, 5);
+  }
+
+  const qBase = `${cleanArtist} ${cleanTitle}`.trim();
+  const qAudio = `${qBase} audio`.trim();
+
+  try {
+    const [ytDirectBase, ytDirectAudio, ytmAll] = await Promise.all([
+      searchYouTubeVideosDirect(qBase).catch(() => [] as YtmTrack[]),
+      searchYouTubeVideosDirect(qAudio).catch(() => [] as YtmTrack[]),
+      searchYtm(qBase, 'all').catch(() => ({ songs: [] as YtmTrack[] })),
+    ]);
+
+    // Prefer YouTube video search candidates first because `- Topic` YTM Art Tracks often fail embed IFrame
+    const pool = [...ytDirectBase, ...ytDirectAudio, ...ytmAll.songs].filter((s) => isValidVideoId(s.videoId));
+    const scored = new Map<string, number>();
+
+    for (const s of pool) {
+      if (hasUnwantedModifier(s.title, params.title, s.artist, params.artist)) continue;
+      const tContain = tokenContainment(s.title, cleanTitle);
+      const tOverlap = tokenOverlap(s.title, cleanTitle);
+      const artistCheck = hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist);
+      if (tContain < 0.55 || !artistCheck.matched) continue;
+
+      if (params.durationSec && params.durationSec > 30 && s.durationSec > 20) {
+        const ratio = Math.abs(s.durationSec - params.durationSec) / params.durationSec;
+        if (ratio > 0.3) continue;
+      }
+
+      const lowerTitle = s.title.toLowerCase();
+      const officialBoost = hasValidArtistMatch(s.artist, params.artist).matched ? 0.9 : 0;
+      const audioBoost = /\b(official\s*audio|audio)\b/i.test(lowerTitle) ? 0.4 : 0;
+      const lyricPenalty = /\b(letra|lyrics)\b/i.test(lowerTitle) && !/\b(letra|lyrics)\b/i.test(params.title) ? 0.25 : 0;
+      const score = tContain * 2.2 + tOverlap + artistCheck.score + officialBoost + audioBoost - lyricPenalty;
+
+      const prev = scored.get(s.videoId);
+      if (prev === undefined || score > prev) {
+        scored.set(s.videoId, score);
+      }
+    }
+
+    const ranked = [...scored.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([id]) => id);
+
+    if (ranked.length > 0) {
+      alternativesCache.set(cacheKey, { ids: ranked.slice(0, 10), at: Date.now() });
+      if (alternativesCache.size > 400) {
+        const first = alternativesCache.keys().next().value;
+        if (first) alternativesCache.delete(first);
+      }
+    }
+
+    return ranked.filter((id) => !excludeSet.has(id)).slice(0, 5);
+  } catch {
+    return [];
+  }
+}
 
 export async function resolveYouTubeVideoId(params: {
   videoId: string;
@@ -2541,13 +2632,14 @@ export async function resolveYouTubeVideoId(params: {
   if (!params.title) return '';
 
   const cleanArtist = splitArtists(params.artist)[0] || params.artist.trim();
-  const cacheKey = `${params.title.toLowerCase().trim()}::${cleanArtist.toLowerCase().trim()}`;
+  const cleanTitle = stripBracketsForSearch(params.title) || params.title.trim();
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
   const cached = resolvedVideoIdCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 30 * 60 * 1000) {
     return cached.videoId;
   }
 
-  const q = `${cleanArtist} ${params.title}`.trim();
+  const q = `${cleanArtist} ${cleanTitle}`.trim();
   try {
     const [ytmAll, ytDirect] = await Promise.all([
       searchYtm(q, 'all').catch(() => ({ songs: [] as YtmTrack[] })),
@@ -2560,8 +2652,8 @@ export async function resolveYouTubeVideoId(params: {
 
     for (const s of pool) {
       if (hasUnwantedModifier(s.title, params.title, s.artist, params.artist)) continue;
-      const tContain = tokenContainment(s.title, params.title);
-      const tOverlap = tokenOverlap(s.title, params.title);
+      const tContain = tokenContainment(s.title, cleanTitle);
+      const tOverlap = tokenOverlap(s.title, cleanTitle);
       const artistCheck = hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist);
       if (tContain < 0.6 || !artistCheck.matched) continue;
 
@@ -2617,6 +2709,9 @@ export async function resolveTrackAudio(params: {
       let res = isValidVideoId(targetVid) ? await tryYoutubeDirect(targetVid, key) : null;
       if (!res && params.title && params.artist) {
         res = await trySoundCloud(params.title, params.artist, params.durationSec, key);
+      }
+      if (!res && params.title && params.artist) {
+        res = await tryJioSaavn(params.title, params.artist, params.durationSec, key);
       }
       if (!res) {
         failedAudioCache.set(key, Date.now());
