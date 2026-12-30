@@ -74,6 +74,7 @@ interface ResolvedStreamTarget {
   provider: string;
   isPreview: boolean;
   resolvedAt: number;
+  hlsSegments?: string[];
 }
 
 const MAX_PLAYLIST_TRACKS = 1000;
@@ -87,6 +88,8 @@ const FETCH_HEADERS: Record<string, string> = {
 
 let ytClientPromise: Promise<Innertube> | null = null;
 let scClientIdCache: { id: string; fetchedAt: number } | null = null;
+let ytDirectBlockedUntil = 0;
+let pipedBlockedUntil = 0;
 
 const homeFeedCache: { data: { sections: YtmSection[]; quickPicks: YtmTrack[] } | null; at: number } = {
   data: null,
@@ -219,7 +222,9 @@ function normalizeText(s: string): string {
 const MODIFIER_WORDS = [
   'nightcore',
   'sped up',
+  'speed up',
   'slowed',
+  'slow down',
   'reverb',
   '8d',
   'karaoke',
@@ -228,17 +233,123 @@ const MODIFIER_WORDS = [
   'bootleg',
   'mashup',
   'cover',
+  'remake',
   'bass boosted',
+  'bassboost',
   'live',
+  'en vivo',
+  'directo',
   'acapella',
+  'a capella',
   'chipmunk',
   'edit',
+  'pitched',
+  'pitch',
+  'flip',
+  'type beat',
+  'free dl',
+  'freestyle',
+  'unreleased',
+  'leak',
+  'tiktok',
+  'tik tok',
+  'version',
+  'extended',
+  'loop',
+  'parody',
+  'parodia',
+  'tutorial',
+  'reaction',
+  'reaccion',
+  'snippet',
+  'preview',
+  'teaser',
+  '1 hour',
+  'tribute',
+  'slow',
+  'fast',
+  'acoustic',
+  'demo',
+  'dj',
 ];
 
-function hasUnwantedModifier(candidateTitle: string, targetTitle: string): boolean {
-  const cLower = candidateTitle.toLowerCase();
-  const tLower = targetTitle.toLowerCase();
-  return MODIFIER_WORDS.some((w) => new RegExp(`\\b${w}\\b`, 'i').test(cLower) && !tLower.includes(w));
+const COMPACT_MODIFIERS = [
+  'spedup',
+  'speedup',
+  'nightcore',
+  'slowed',
+  'bassboost',
+  '8daudio',
+  'typebeat',
+  'chipmunk',
+];
+
+function normalizeModifierText(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function hasUnwantedModifier(
+  candidateTitle: string,
+  targetTitle: string,
+  candidateUser = '',
+  targetArtist = '',
+): boolean {
+  const cTitle = normalizeModifierText(candidateTitle);
+  const cUser = normalizeModifierText(candidateUser);
+  const tNorm = normalizeModifierText(`${targetTitle} ${targetArtist}`);
+
+  for (const w of MODIFIER_WORDS) {
+    const rx = new RegExp(`\\b${w.replace(/\s+/g, '\\s+')}\\b`, 'i');
+    if (rx.test(tNorm)) continue;
+    if (rx.test(cTitle)) return true;
+    if (
+      cUser &&
+      w !== 'live' &&
+      w !== 'version' &&
+      w !== 'extended' &&
+      w !== 'demo' &&
+      w !== 'dj' &&
+      w !== 'slow' &&
+      w !== 'fast' &&
+      rx.test(cUser)
+    ) {
+      return true;
+    }
+  }
+
+  const cCompact = `${cTitle} ${cUser}`.replace(/[^a-z0-9]/g, '');
+  const tCompact = tNorm.replace(/[^a-z0-9]/g, '');
+  return COMPACT_MODIFIERS.some((w) => cCompact.includes(w) && !tCompact.includes(w));
+}
+
+function splitArtists(artist: string): string[] {
+  return artist
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\//i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function hasValidArtistMatch(candidateCombined: string, targetArtist: string): { matched: boolean; score: number } {
+  const parts = splitArtists(targetArtist);
+  const primary = parts[0] || targetArtist.trim();
+  const normPrimary = normalizeText(primary);
+  if (
+    !normPrimary ||
+    normPrimary === 'unknown artist' ||
+    normPrimary === 'youtube music' ||
+    normPrimary === 'various artists'
+  ) {
+    return { matched: true, score: 0.5 };
+  }
+
+  let bestScore = tokenContainment(candidateCombined, primary);
+  for (const p of parts) {
+    bestScore = Math.max(bestScore, tokenContainment(candidateCombined, p));
+  }
+  return { matched: bestScore >= 0.5, score: bestScore };
 }
 
 function tokenOverlap(a: string, b: string): number {
@@ -2069,12 +2180,17 @@ async function probeStreamUrl(url: string): Promise<boolean> {
 
 async function tryYoutubeDirectUrl(videoId: string): Promise<ResolvedStreamTarget | null> {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  if (Date.now() < ytDirectBlockedUntil) return null;
   try {
     const yt = await getYt();
+    let loginBlocked = false;
     for (const client of ['IOS', 'ANDROID'] as const) {
       try {
         const info = await yt.getBasicInfo(videoId, { client });
-        if (info.playability_status?.status !== 'OK') continue;
+        if (info.playability_status?.status !== 'OK') {
+          if (info.playability_status?.status === 'LOGIN_REQUIRED') loginBlocked = true;
+          continue;
+        }
         const fmts = (info.streaming_data?.adaptive_formats || [])
           .filter((f) => f.has_audio && !f.has_video && typeof f.url === 'string' && f.url.startsWith('http'))
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -2095,6 +2211,9 @@ async function tryYoutubeDirectUrl(videoId: string): Promise<ResolvedStreamTarge
         // try next client
       }
     }
+    if (loginBlocked) {
+      ytDirectBlockedUntil = Date.now() + 10 * 60 * 1000;
+    }
   } catch {
     // ignore
   }
@@ -2103,45 +2222,50 @@ async function tryYoutubeDirectUrl(videoId: string): Promise<ResolvedStreamTarge
 
 async function tryPipedFallback(videoId: string): Promise<ResolvedStreamTarget | null> {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  if (Date.now() < pipedBlockedUntil) return null;
   const instances = [
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.adminforge.de',
     'https://api.piped.private.coffee',
   ];
-  for (const base of instances) {
-    try {
-      const r = await fetchWithTimeout(`${base}/streams/${videoId}`, {}, 4500);
-      if (!r.ok) continue;
-      const data = (await r.json()) as {
-        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-      };
-      const streams = (data.audioStreams || [])
-        .filter((s) => s.url && s.url.startsWith('http'))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      const chosen = streams.find((s) => s.mimeType?.includes('mp4')) || streams[0];
-      if (chosen?.url && (await probeStreamUrl(chosen.url))) {
-        return {
-          url: chosen.url,
-          mimeType: chosen.mimeType?.split(';')[0] || 'audio/mp4',
-          provider: 'YouTube Music Proxy',
-          isPreview: false,
-          resolvedAt: Date.now(),
+  try {
+    const result = await Promise.any(
+      instances.map(async (base) => {
+        const r = await fetchWithTimeout(`${base}/streams/${videoId}`, {}, 2500);
+        if (!r.ok) throw new Error('Piped unavailable');
+        const data = (await r.json()) as {
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
         };
-      }
-    } catch {
-      // try next instance
-    }
+        const streams = (data.audioStreams || [])
+          .filter((s) => s.url && s.url.startsWith('http'))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const chosen = streams.find((s) => s.mimeType?.includes('mp4')) || streams[0];
+        if (chosen?.url && (await probeStreamUrl(chosen.url))) {
+          return {
+            url: chosen.url,
+            mimeType: chosen.mimeType?.split(';')[0] || 'audio/mp4',
+            provider: 'YouTube Music Proxy',
+            isPreview: false,
+            resolvedAt: Date.now(),
+          } satisfies ResolvedStreamTarget;
+        }
+        throw new Error('No playable stream');
+      }),
+    );
+    return result;
+  } catch {
+    pipedBlockedUntil = Date.now() + 5 * 60 * 1000;
+    return null;
   }
-  return null;
 }
 
 async function tryJioSaavn(title: string, artist: string, durationSec: number): Promise<ResolvedStreamTarget | null> {
   try {
-    const q = `${normalizeText(title)} ${normalizeText(artist.split(',')[0] || artist)}`.trim();
+    const q = `${normalizeText(title)} ${normalizeText(splitArtists(artist)[0] || artist)}`.trim();
     const res = await fetchWithTimeout(
       `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=8`,
       {},
-      7000,
+      6000,
     );
     if (!res.ok) return null;
     const json = (await res.json()) as {
@@ -2162,17 +2286,19 @@ async function tryJioSaavn(title: string, artist: string, durationSec: number): 
     for (const item of items) {
       const candTitle = item.name || '';
       const candArtist = (item.artists?.primary || []).map((a) => a.name).join(' ');
-      if (hasUnwantedModifier(candTitle, title)) continue;
+      if (hasUnwantedModifier(candTitle, title, candArtist, artist)) continue;
 
-      const tScore = tokenOverlap(candTitle, title);
-      const aScore = tokenOverlap(`${candArtist} ${candTitle}`, artist);
-      if (tScore < 0.55 || aScore < 0.35) continue;
+      const tContain = tokenContainment(candTitle, title);
+      const tOverlap = tokenOverlap(candTitle, title);
+      const artistCheck = hasValidArtistMatch(`${candArtist} ${candTitle}`, artist);
+      if (tContain < 0.75 || tOverlap < 0.5 || !artistCheck.matched) continue;
 
       const candDur = Number(item.duration || 0);
       const durDiff = durationSec > 0 && candDur > 0 ? Math.abs(candDur - durationSec) : 0;
-      if (durationSec > 0 && candDur > 0 && durDiff > 22) continue;
+      const maxAllowedDiff = durationSec > 0 ? Math.max(7, Math.round(durationSec * 0.05)) : 20;
+      if (durationSec > 0 && candDur > 0 && durDiff > maxAllowedDiff) continue;
 
-      const score = tScore * 2 + aScore * 1.5 - durDiff * 0.02;
+      const score = tOverlap * 2 + artistCheck.score * 1.5 - durDiff * 0.02;
       const dl = item.downloadUrl?.[item.downloadUrl.length - 1]?.url;
       if (dl && score > bestScore) {
         bestScore = score;
@@ -2199,7 +2325,7 @@ interface ScTrack {
   title?: string;
   duration?: number;
   policy?: string;
-  user?: { username?: string };
+  user?: { username?: string; verified?: boolean };
   media?: {
     transcodings?: Array<{
       url?: string;
@@ -2208,11 +2334,24 @@ interface ScTrack {
   };
 }
 
+function parseHlsMp4Playlist(m3u8Text: string): string[] | null {
+  const initMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
+  const initUrl = initMatch?.[1];
+  const segments = m3u8Text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => Boolean(line) && !line.startsWith('#') && line.startsWith('http'));
+  if (!initUrl || segments.length === 0) return null;
+  // Keep total Worker subrequests safely below Cloudflare's 50-subrequest cap
+  if (segments.length > 36) return null;
+  return [initUrl, ...segments];
+}
+
 async function trySoundCloud(title: string, artist: string, durationSec: number): Promise<ResolvedStreamTarget | null> {
   const clientId = await getSoundCloudClientId();
   if (!clientId) return null;
 
-  const cleanArtist = artist.split(',')[0]?.trim() || artist;
+  const cleanArtist = splitArtists(artist)[0] || artist.trim();
   const queries = [`${cleanArtist} ${title}`.trim(), `${title} ${cleanArtist}`.trim()];
   const allCandidates: ScTrack[] = [];
 
@@ -2221,7 +2360,7 @@ async function trySoundCloud(title: string, artist: string, durationSec: number)
       const r = await fetchWithTimeout(
         `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${clientId}&limit=15`,
         {},
-        7000,
+        6500,
       );
       if (r.status === 401 || r.status === 403) {
         await getSoundCloudClientId(true);
@@ -2232,67 +2371,113 @@ async function trySoundCloud(title: string, artist: string, durationSec: number)
       for (const item of data.collection || []) {
         allCandidates.push(item);
       }
-      if (allCandidates.length >= 12) break;
+      if (allCandidates.length >= 15) break;
     } catch {
       // ignore
     }
   }
 
+  let referenceDurationSec = durationSec > 0 ? durationSec : 0;
+  if (referenceDurationSec === 0) {
+    for (const track of allCandidates) {
+      const dur = Math.round((track.duration || 0) / 1000);
+      if (dur <= 35) continue;
+      const candTitle = track.title || '';
+      const candUser = track.user?.username || '';
+      if (
+        !hasUnwantedModifier(candTitle, title, candUser, artist) &&
+        tokenContainment(candTitle, title) >= 0.8 &&
+        normalizeText(candUser) === normalizeText(cleanArtist)
+      ) {
+        referenceDurationSec = dur;
+        break;
+      }
+    }
+  }
+
   const scored = allCandidates
     .map((track) => {
-      const progressive = (track.media?.transcodings || []).find(
-        (tr) => tr.format?.protocol === 'progressive' && tr.url,
+      const transcodings = track.media?.transcodings || [];
+      const progressive = transcodings.find((tr) => tr.format?.protocol === 'progressive' && tr.url);
+      const hlsMp4 = transcodings.find(
+        (tr) => tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('mp4') && tr.url,
       );
-      if (!progressive?.url) return null;
+      const chosen = progressive || hlsMp4;
+      if (!chosen?.url) return null;
 
       const candTitle = track.title || '';
       const candUser = track.user?.username || '';
       const combined = `${candUser} ${candTitle}`;
       const dur = Math.round((track.duration || 0) / 1000);
-      const isSnip = track.policy === 'SNIP' || dur <= 35;
+      if (track.policy === 'SNIP' || dur <= 35) return null;
 
-      const tContain = tokenContainment(combined, title);
-      const aContain = tokenContainment(combined, cleanArtist);
-      if (tContain < 0.65) return null;
-      if (cleanArtist && cleanArtist !== 'Unknown Artist' && aContain < 0.4 && tContain < 1) return null;
+      if (hasUnwantedModifier(candTitle, title, candUser, artist)) return null;
 
-      let score = tContain * 3.0 + aContain * 2.5 + tokenOverlap(candTitle, title) * 1.2;
-      if (isSnip) score -= 4.5;
-      if (hasUnwantedModifier(candTitle, title)) score -= 3.2;
+      const tContain = tokenContainment(candTitle, title);
+      if (tContain < 0.75) return null;
 
-      if (durationSec > 0 && dur > 35) {
-        const diff = Math.abs(dur - durationSec);
-        if (diff <= 8) score += 2.4;
-        else if (diff <= 20) score += 1.5;
-        else if (diff <= 50) score += 0.5;
-        else if (diff > 120) score -= 1.2;
+      const artistCheck = hasValidArtistMatch(combined, artist);
+      if (!artistCheck.matched) return null;
+
+      const titleOverlap = tokenOverlap(candTitle, `${cleanArtist} ${title}`);
+      if (titleOverlap < 0.35 && tokenOverlap(candTitle, title) < 0.5) return null;
+
+      if (referenceDurationSec > 0) {
+        const maxAllowedDiff = Math.max(7, Math.round(referenceDurationSec * 0.04));
+        if (Math.abs(dur - referenceDurationSec) > maxAllowedDiff) return null;
       }
 
-      if (normalizeText(candUser).includes(normalizeText(cleanArtist))) {
-        score += 1.2;
+      let score = tContain * 3.0 + artistCheck.score * 2.5 + tokenOverlap(candTitle, title) * 1.4;
+      if (referenceDurationSec > 0) {
+        const diff = Math.abs(dur - referenceDurationSec);
+        score += Math.max(0, 2.5 - diff * 0.25);
       }
 
-      return { progressive, score, isSnip };
+      const normUser = normalizeText(candUser);
+      const normArtist = normalizeText(cleanArtist);
+      if (normArtist && normUser && (normUser === normArtist || normUser.includes(normArtist))) {
+        score += 1.5;
+      }
+      if (track.user?.verified) {
+        score += 0.6;
+      }
+
+      return { chosen, score, isHls: chosen.format?.protocol === 'hls' };
     })
     .filter((x): x is NonNullable<typeof x> => Boolean(x))
     .sort((a, b) => b.score - a.score);
 
   for (const cand of scored.slice(0, 3)) {
-    if (cand.isSnip && scored.some((s) => !s.isSnip)) continue;
     try {
       const streamMeta = (await fetchWithTimeout(
-        `${cand.progressive.url}?client_id=${clientId}`,
+        `${cand.chosen.url}?client_id=${clientId}`,
         {},
         5000,
       ).then((r) => r.json())) as { url?: string };
       if (!streamMeta?.url) continue;
-      return {
-        url: streamMeta.url,
-        mimeType: 'audio/mpeg',
-        provider: 'SoundCloud Full',
-        isPreview: cand.isSnip,
-        resolvedAt: Date.now(),
-      };
+
+      if (!cand.isHls) {
+        return {
+          url: streamMeta.url,
+          mimeType: 'audio/mpeg',
+          provider: 'SoundCloud Full',
+          isPreview: false,
+          resolvedAt: Date.now(),
+        };
+      }
+
+      const m3u8Text = await fetchWithTimeout(streamMeta.url, {}, 5000).then((r) => (r.ok ? r.text() : ''));
+      const hlsSegments = parseHlsMp4Playlist(m3u8Text);
+      if (hlsSegments) {
+        return {
+          url: streamMeta.url,
+          mimeType: 'audio/mp4',
+          provider: 'SoundCloud Full',
+          isPreview: false,
+          resolvedAt: Date.now(),
+          hlsSegments,
+        };
+      }
     } catch {
       // try next
     }
@@ -2302,15 +2487,24 @@ async function trySoundCloud(title: string, artist: string, durationSec: number)
 }
 
 async function tryDeezerOrItunesFallback(title: string, artist: string): Promise<ResolvedStreamTarget | null> {
-  const q = `${title} ${artist.split(',')[0] || artist}`.trim();
+  const cleanArtist = splitArtists(artist)[0] || artist.trim();
+  const q = `${title} ${cleanArtist}`.trim();
   try {
-    const r = await fetchWithTimeout(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=5`, {}, 5000);
+    const r = await fetchWithTimeout(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`, {}, 5000);
     if (r.ok) {
-      const j = (await r.json()) as { data?: Array<{ preview?: string }> };
-      const preview = j.data?.find((d) => d.preview)?.preview;
-      if (preview) {
+      const j = (await r.json()) as {
+        data?: Array<{ title?: string; preview?: string; artist?: { name?: string } }>;
+      };
+      const match = j.data?.find(
+        (d) =>
+          Boolean(d.preview) &&
+          !hasUnwantedModifier(d.title || '', title, d.artist?.name || '', artist) &&
+          tokenContainment(d.title || '', title) >= 0.65 &&
+          hasValidArtistMatch(`${d.artist?.name || ''} ${d.title || ''}`, artist).matched,
+      );
+      if (match?.preview) {
         return {
-          url: preview,
+          url: match.preview,
           mimeType: 'audio/mpeg',
           provider: 'Deezer Preview',
           isPreview: true,
@@ -2324,16 +2518,24 @@ async function tryDeezerOrItunesFallback(title: string, artist: string): Promise
 
   try {
     const r = await fetchWithTimeout(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=5`,
+      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=8`,
       {},
       5000,
     );
     if (r.ok) {
-      const j = (await r.json()) as { results?: Array<{ previewUrl?: string }> };
-      const preview = j.results?.find((d) => d.previewUrl)?.previewUrl;
-      if (preview) {
+      const j = (await r.json()) as {
+        results?: Array<{ trackName?: string; artistName?: string; previewUrl?: string }>;
+      };
+      const match = j.results?.find(
+        (d) =>
+          Boolean(d.previewUrl) &&
+          !hasUnwantedModifier(d.trackName || '', title, d.artistName || '', artist) &&
+          tokenContainment(d.trackName || '', title) >= 0.65 &&
+          hasValidArtistMatch(`${d.artistName || ''} ${d.trackName || ''}`, artist).matched,
+      );
+      if (match?.previewUrl) {
         return {
-          url: preview,
+          url: match.previewUrl,
           mimeType: 'audio/mp4',
           provider: 'Apple Preview',
           isPreview: true,
@@ -3583,6 +3785,44 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
     let target = await resolveTrackStreamUrl({ videoId, title, artist, durationSec }).catch(() => null);
     if (!target) {
       return jsonResponse(request, { error: 'Audio stream unavailable for this track' }, 404);
+    }
+
+    if (target.hlsSegments && target.hlsSegments.length > 0) {
+      const resHeaders = corsHeaders(request);
+      resHeaders.set('Accept-Ranges', 'none');
+      resHeaders.set('Content-Type', target.mimeType || 'audio/mp4');
+      resHeaders.set('Cache-Control', 'public, max-age=1800');
+      resHeaders.set('X-Convx-Provider', target.provider);
+      resHeaders.set('X-Convx-Preview', target.isPreview ? '1' : '0');
+
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: resHeaders });
+      }
+
+      const segments = target.hlsSegments;
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            for (const segUrl of segments) {
+              const segRes = await fetchWithTimeout(
+                segUrl,
+                { headers: { 'User-Agent': FETCH_HEADERS['User-Agent'] } },
+                8000,
+              );
+              if (!segRes.ok) {
+                throw new Error(`Segment fetch failed: ${segRes.status}`);
+              }
+              const buf = new Uint8Array(await segRes.arrayBuffer());
+              controller.enqueue(buf);
+            }
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+
+      return new Response(body, { status: 200, headers: resHeaders });
     }
 
     const reqHeaders = new Headers();

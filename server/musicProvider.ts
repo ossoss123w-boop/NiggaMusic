@@ -142,7 +142,9 @@ function normalizeText(s: string): string {
 const MODIFIER_WORDS = [
   'nightcore',
   'sped up',
+  'speed up',
   'slowed',
+  'slow down',
   'reverb',
   '8d',
   'karaoke',
@@ -151,17 +153,123 @@ const MODIFIER_WORDS = [
   'bootleg',
   'mashup',
   'cover',
+  'remake',
   'bass boosted',
+  'bassboost',
   'live',
+  'en vivo',
+  'directo',
   'acapella',
+  'a capella',
   'chipmunk',
   'edit',
+  'pitched',
+  'pitch',
+  'flip',
+  'type beat',
+  'free dl',
+  'freestyle',
+  'unreleased',
+  'leak',
+  'tiktok',
+  'tik tok',
+  'version',
+  'extended',
+  'loop',
+  'parody',
+  'parodia',
+  'tutorial',
+  'reaction',
+  'reaccion',
+  'snippet',
+  'preview',
+  'teaser',
+  '1 hour',
+  'tribute',
+  'slow',
+  'fast',
+  'acoustic',
+  'demo',
+  'dj',
 ];
 
-function hasUnwantedModifier(candidateTitle: string, targetTitle: string): boolean {
-  const cLower = candidateTitle.toLowerCase();
-  const tLower = targetTitle.toLowerCase();
-  return MODIFIER_WORDS.some((w) => new RegExp(`\\b${w}\\b`, 'i').test(cLower) && !tLower.includes(w));
+const COMPACT_MODIFIERS = [
+  'spedup',
+  'speedup',
+  'nightcore',
+  'slowed',
+  'bassboost',
+  '8daudio',
+  'typebeat',
+  'chipmunk',
+];
+
+function normalizeModifierText(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function hasUnwantedModifier(
+  candidateTitle: string,
+  targetTitle: string,
+  candidateUser = '',
+  targetArtist = '',
+): boolean {
+  const cTitle = normalizeModifierText(candidateTitle);
+  const cUser = normalizeModifierText(candidateUser);
+  const tNorm = normalizeModifierText(`${targetTitle} ${targetArtist}`);
+
+  for (const w of MODIFIER_WORDS) {
+    const rx = new RegExp(`\\b${w.replace(/\s+/g, '\\s+')}\\b`, 'i');
+    if (rx.test(tNorm)) continue;
+    if (rx.test(cTitle)) return true;
+    if (
+      cUser &&
+      w !== 'live' &&
+      w !== 'version' &&
+      w !== 'extended' &&
+      w !== 'demo' &&
+      w !== 'dj' &&
+      w !== 'slow' &&
+      w !== 'fast' &&
+      rx.test(cUser)
+    ) {
+      return true;
+    }
+  }
+
+  const cCompact = `${cTitle} ${cUser}`.replace(/[^a-z0-9]/g, '');
+  const tCompact = tNorm.replace(/[^a-z0-9]/g, '');
+  return COMPACT_MODIFIERS.some((w) => cCompact.includes(w) && !tCompact.includes(w));
+}
+
+function splitArtists(artist: string): string[] {
+  return artist
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\//i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function hasValidArtistMatch(candidateCombined: string, targetArtist: string): { matched: boolean; score: number } {
+  const parts = splitArtists(targetArtist);
+  const primary = parts[0] || targetArtist.trim();
+  const normPrimary = normalizeText(primary);
+  if (
+    !normPrimary ||
+    normPrimary === 'unknown artist' ||
+    normPrimary === 'youtube music' ||
+    normPrimary === 'various artists'
+  ) {
+    return { matched: true, score: 0.5 };
+  }
+
+  let bestScore = tokenContainment(candidateCombined, primary);
+  for (const p of parts) {
+    bestScore = Math.max(bestScore, tokenContainment(candidateCombined, p));
+  }
+  return { matched: bestScore >= 0.5, score: bestScore };
 }
 
 function tokenOverlap(a: string, b: string): number {
@@ -1588,17 +1696,19 @@ async function tryJioSaavn(
     for (const item of items) {
       const candTitle = item.name || '';
       const candArtist = (item.artists?.primary || []).map((a) => a.name).join(' ');
-      if (hasUnwantedModifier(candTitle, title)) continue;
+      if (hasUnwantedModifier(candTitle, title, candArtist, artist)) continue;
 
-      const tScore = tokenOverlap(candTitle, title);
-      const aScore = tokenOverlap(`${candArtist} ${candTitle}`, artist);
-      if (tScore < 0.55 || aScore < 0.35) continue;
+      const tContain = tokenContainment(candTitle, title);
+      const tOverlap = tokenOverlap(candTitle, title);
+      const artistCheck = hasValidArtistMatch(`${candArtist} ${candTitle}`, artist);
+      if (tContain < 0.75 || tOverlap < 0.5 || !artistCheck.matched) continue;
 
       const candDur = Number(item.duration || 0);
       const durDiff = durationSec > 0 && candDur > 0 ? Math.abs(candDur - durationSec) : 0;
-      if (durationSec > 0 && candDur > 0 && durDiff > 22) continue;
+      const maxAllowedDiff = durationSec > 0 ? Math.max(7, Math.round(durationSec * 0.05)) : 20;
+      if (durationSec > 0 && candDur > 0 && durDiff > maxAllowedDiff) continue;
 
-      const score = tScore * 2 + aScore * 1.5 - durDiff * 0.02;
+      const score = tOverlap * 2 + artistCheck.score * 1.5 - durDiff * 0.02;
       const dl = item.downloadUrl?.[item.downloadUrl.length - 1]?.url;
       if (dl && score > bestScore) {
         bestScore = score;
@@ -1619,7 +1729,7 @@ interface ScTrack {
   title?: string;
   duration?: number;
   policy?: string;
-  user?: { username?: string };
+  user?: { username?: string; verified?: boolean };
   media?: {
     transcodings?: Array<{
       url?: string;
@@ -1637,7 +1747,7 @@ async function trySoundCloud(
   const clientId = await getSoundCloudClientId();
   if (!clientId) return null;
 
-  const cleanArtist = artist.split(',')[0]?.trim() || artist;
+  const cleanArtist = splitArtists(artist)[0] || artist.trim();
   const queries = [
     `${cleanArtist} ${title}`.trim(),
     `${title} ${cleanArtist}`.trim(),
@@ -1659,9 +1769,28 @@ async function trySoundCloud(
       for (const item of data.collection || []) {
         allCandidates.push(item);
       }
-      if (allCandidates.length >= 12) break;
+      if (allCandidates.length >= 15) break;
     } catch {
       // ignore
+    }
+  }
+
+  // Infer reference duration from any official SoundCloud record when caller durationSec is missing
+  let referenceDurationSec = durationSec > 0 ? durationSec : 0;
+  if (referenceDurationSec === 0) {
+    for (const track of allCandidates) {
+      const dur = Math.round((track.duration || 0) / 1000);
+      if (dur <= 35) continue;
+      const candTitle = track.title || '';
+      const candUser = track.user?.username || '';
+      if (
+        !hasUnwantedModifier(candTitle, title, candUser, artist) &&
+        tokenContainment(candTitle, title) >= 0.8 &&
+        normalizeText(candUser) === normalizeText(cleanArtist)
+      ) {
+        referenceDurationSec = dur;
+        break;
+      }
     }
   }
 
@@ -1676,27 +1805,37 @@ async function trySoundCloud(
       const candUser = track.user?.username || '';
       const combined = `${candUser} ${candTitle}`;
       const dur = Math.round((track.duration || 0) / 1000);
-      const isSnip = track.policy === 'SNIP' || dur <= 35;
+      if (track.policy === 'SNIP' || dur <= 35) return null;
 
-      const tContain = tokenContainment(combined, title);
-      const aContain = tokenContainment(combined, cleanArtist);
-      if (tContain < 0.65) return null;
-      if (cleanArtist && cleanArtist !== 'Unknown Artist' && aContain < 0.4 && tContain < 1) return null;
+      if (hasUnwantedModifier(candTitle, title, candUser, artist)) return null;
 
-      let score = tContain * 3.0 + aContain * 2.5 + tokenOverlap(candTitle, title) * 1.2;
-      if (isSnip) score -= 4.5;
-      if (hasUnwantedModifier(candTitle, title)) score -= 3.2;
+      const tContain = tokenContainment(candTitle, title);
+      if (tContain < 0.75) return null;
 
-      if (durationSec > 0 && dur > 35) {
-        const diff = Math.abs(dur - durationSec);
-        if (diff <= 8) score += 2.4;
-        else if (diff <= 20) score += 1.5;
-        else if (diff <= 50) score += 0.5;
-        else if (diff > 120) score -= 1.2;
+      const artistCheck = hasValidArtistMatch(combined, artist);
+      if (!artistCheck.matched) return null;
+
+      const titleOverlap = tokenOverlap(candTitle, `${cleanArtist} ${title}`);
+      if (titleOverlap < 0.35 && tokenOverlap(candTitle, title) < 0.5) return null;
+
+      if (referenceDurationSec > 0) {
+        const maxAllowedDiff = Math.max(7, Math.round(referenceDurationSec * 0.04));
+        if (Math.abs(dur - referenceDurationSec) > maxAllowedDiff) return null;
       }
 
-      if (normalizeText(candUser).includes(normalizeText(cleanArtist))) {
-        score += 1.2;
+      let score = tContain * 3.0 + artistCheck.score * 2.5 + tokenOverlap(candTitle, title) * 1.4;
+      if (referenceDurationSec > 0) {
+        const diff = Math.abs(dur - referenceDurationSec);
+        score += Math.max(0, 2.5 - diff * 0.25);
+      }
+
+      const normUser = normalizeText(candUser);
+      const normArtist = normalizeText(cleanArtist);
+      if (normArtist && normUser && (normUser === normArtist || normUser.includes(normArtist))) {
+        score += 1.5;
+      }
+      if (track.user?.verified) {
+        score += 0.6;
       }
 
       const progressive = transcodings.find((tr) => tr.format?.protocol === 'progressive');
@@ -1709,13 +1848,12 @@ async function trySoundCloud(
       const chosen = progressive || hlsMp4 || hlsMpeg;
       if (!chosen?.url) return null;
 
-      return { track, chosen, score, isSnip };
+      return { track, chosen, score };
     })
     .filter((x): x is NonNullable<typeof x> => Boolean(x))
     .sort((a, b) => b.score - a.score);
 
   for (const cand of scored.slice(0, 3)) {
-    if (cand.isSnip && scored.some((s) => !s.isSnip)) continue;
     try {
       const streamMeta = (await fetch(`${cand.chosen.url}?client_id=${clientId}`, {
         signal: AbortSignal.timeout(5000),
@@ -1729,7 +1867,7 @@ async function trySoundCloud(
           'mp3',
           'audio/mpeg',
           'SoundCloud Full',
-          cand.isSnip,
+          false,
         );
         if (ok) return ok;
       } else {
@@ -1750,16 +1888,25 @@ async function tryDeezerOrItunesFallback(
   artist: string,
   key: string,
 ): Promise<CachedAudioMeta | null> {
-  const q = `${title} ${artist.split(',')[0] || artist}`.trim();
+  const cleanArtist = splitArtists(artist)[0] || artist.trim();
+  const q = `${title} ${cleanArtist}`.trim();
   try {
-    const r = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=5`, {
+    const r = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`, {
       signal: AbortSignal.timeout(5000),
     });
     if (r.ok) {
-      const j = (await r.json()) as { data?: Array<{ preview?: string }> };
-      const preview = j.data?.find((d) => d.preview)?.preview;
-      if (preview) {
-        return await downloadToCache(key, preview, 'mp3', 'audio/mpeg', 'Deezer Preview', true);
+      const j = (await r.json()) as {
+        data?: Array<{ title?: string; preview?: string; artist?: { name?: string } }>;
+      };
+      const match = j.data?.find(
+        (d) =>
+          Boolean(d.preview) &&
+          !hasUnwantedModifier(d.title || '', title, d.artist?.name || '', artist) &&
+          tokenContainment(d.title || '', title) >= 0.65 &&
+          hasValidArtistMatch(`${d.artist?.name || ''} ${d.title || ''}`, artist).matched,
+      );
+      if (match?.preview) {
+        return await downloadToCache(key, match.preview, 'mp3', 'audio/mpeg', 'Deezer Preview', true);
       }
     }
   } catch {
@@ -1768,14 +1915,22 @@ async function tryDeezerOrItunesFallback(
 
   try {
     const r = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=5`,
+      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=8`,
       { signal: AbortSignal.timeout(5000) },
     );
     if (r.ok) {
-      const j = (await r.json()) as { results?: Array<{ previewUrl?: string }> };
-      const preview = j.results?.find((d) => d.previewUrl)?.previewUrl;
-      if (preview) {
-        return await downloadToCache(key, preview, 'm4a', 'audio/mp4', 'Apple Preview', true);
+      const j = (await r.json()) as {
+        results?: Array<{ trackName?: string; artistName?: string; previewUrl?: string }>;
+      };
+      const match = j.results?.find(
+        (d) =>
+          Boolean(d.previewUrl) &&
+          !hasUnwantedModifier(d.trackName || '', title, d.artistName || '', artist) &&
+          tokenContainment(d.trackName || '', title) >= 0.65 &&
+          hasValidArtistMatch(`${d.artistName || ''} ${d.trackName || ''}`, artist).matched,
+      );
+      if (match?.previewUrl) {
+        return await downloadToCache(key, match.previewUrl, 'm4a', 'audio/mp4', 'Apple Preview', true);
       }
     }
   } catch {

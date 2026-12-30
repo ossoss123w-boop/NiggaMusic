@@ -545,6 +545,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const togglePlayRef = useRef<(forcePlay?: boolean) => void>(() => {});
   const seekRef = useRef<(sec: number) => void>(() => {});
   const autoAdvancedRef = useRef<(nextSong: Song) => void>(() => {});
+  const speedResetTimerRef = useRef<number | null>(null);
+  const autoDjRateActiveRef = useRef(false);
   const engineRef = useRef<ConvxAudioEngine | null>(null);
 
   if (!engineRef.current) {
@@ -617,6 +619,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     return () => {
+      if (speedResetTimerRef.current !== null) {
+        window.clearTimeout(speedResetTimerRef.current);
+        speedResetTimerRef.current = null;
+      }
       engineRef.current?.destroy();
     };
   }, []);
@@ -983,9 +989,21 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       setCurrentTimeSec(0);
       setIsPlaying(true);
+      if (speedResetTimerRef.current !== null) {
+        window.clearTimeout(speedResetTimerRef.current);
+        speedResetTimerRef.current = null;
+      }
       if (speedAdjustment !== 1.0) {
+        autoDjRateActiveRef.current = true;
         setPlaybackRate(Number(speedAdjustment.toFixed(3)));
-        window.setTimeout(() => setPlaybackRate(1.0), Math.max(2500, crossfadeSec * 1000));
+        speedResetTimerRef.current = window.setTimeout(() => {
+          speedResetTimerRef.current = null;
+          autoDjRateActiveRef.current = false;
+          setPlaybackRate(1.0);
+        }, Math.max(2500, crossfadeSec * 1000));
+      } else if (autoDjRateActiveRef.current) {
+        autoDjRateActiveRef.current = false;
+        setPlaybackRate(1.0);
       }
       engineRef.current?.loadAndPlay(effective, 0, crossfadeSec);
       recordListen(effective);
