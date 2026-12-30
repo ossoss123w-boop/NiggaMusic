@@ -75,7 +75,7 @@ const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 5500;
 const STREAM_LOAD_TIMEOUT_MS = 6500;
 const YT_STALL_TIMEOUT_MS = 6500;
-const FAST_START_BUDGET_MS = 450;
+const FAST_START_BUDGET_MS = 1500;
 const BACKEND_COOLDOWN_MS = 3 * 60 * 1000;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
@@ -1460,6 +1460,33 @@ export class ConvxAudioEngine {
           const ytVid =
             resolved?.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
           await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
+
+          // If /api/resolve finishes slightly after the fast-start budget while the app
+          // is still visible, upgrade seamlessly to native <audio> so iOS/Android keeps
+          // playing when the user switches apps or locks the screen.
+          void resolvePromise.then((late) => {
+            if (
+              !late ||
+              late.status !== 'ready' ||
+              !late.streamUrl ||
+              token !== this.playToken ||
+              !this.isPlaying ||
+              this.activePipeline !== 'yt'
+            ) {
+              return;
+            }
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+              return;
+            }
+            let curYtSec = this.positionSec;
+            try {
+              const t = Number(this.ytPlayer?.getCurrentTime?.() || 0);
+              if (Number.isFinite(t) && t > 0) curYtSec = t;
+            } catch {
+              // ignore
+            }
+            this.playUrlOnSingleAudio(song, late.streamUrl, Math.max(0, curYtSec), 0, token);
+          });
         }
       }
     } else {

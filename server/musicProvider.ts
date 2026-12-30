@@ -3,7 +3,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { Innertube } from 'youtubei.js';
+import vm from 'node:vm';
+import { Constants, Innertube, Platform } from 'youtubei.js';
+
+Platform.shim.eval = async (data, env) => {
+  const script = new vm.Script(`(function() { ${data.output} })()`);
+  return script.runInNewContext({ URL, URLSearchParams, console, ...env }, { timeout: 2500 });
+};
 
 export interface YtmTrack {
   id: string;
@@ -1702,12 +1708,16 @@ async function downloadToCache(
   mimeType: string,
   provider: string,
   isPreview: boolean,
+  extraHeaders?: Record<string, string>,
 ): Promise<CachedAudioMeta | null> {
   await ensureCacheDir();
   const filePath = path.join(CACHE_DIR, `${key}.${ext}`);
   const r = await fetch(url, {
-    signal: AbortSignal.timeout(25000),
-    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
+    signal: AbortSignal.timeout(18000),
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      ...(extraHeaders || {}),
+    },
   });
   if (!r.ok || !r.body) return null;
   const buf = Buffer.from(await r.arrayBuffer());
@@ -2200,16 +2210,35 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
               .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
             if (fmts.length === 0) continue;
             const preferred = fmts.find((f) => f.mime_type?.includes('mp4')) || fmts[0];
-            const url = preferred.url || (await preferred.decipher(yt.session.player));
+            let url = '';
+            if (yt.session.player) {
+              try {
+                url = await preferred.decipher(yt.session.player);
+              } catch {
+                url = preferred.url || '';
+              }
+            } else {
+              url = preferred.url || '';
+            }
             if (url) {
               const isMp4 = preferred.mime_type?.includes('mp4');
+              const dlHeaders: Record<string, string> =
+                client === 'TV'
+                  ? { 'User-Agent': Constants.CLIENTS.TV.USER_AGENT }
+                  : client === 'ANDROID'
+                    ? { 'User-Agent': Constants.CLIENTS.ANDROID.USER_AGENT }
+                    : {
+                        Origin: 'https://www.youtube.com',
+                        Referer: 'https://www.youtube.com/',
+                      };
               const cached = await downloadToCache(
                 key,
                 url,
                 isMp4 ? 'm4a' : 'webm',
                 isMp4 ? 'audio/mp4' : 'audio/webm',
-                'YouTube Music Direct',
+                `YouTube Music Direct (${client})`,
                 false,
+                dlHeaders,
               );
               if (cached) {
                 ytConsecutiveLoginBlocks = 0;
