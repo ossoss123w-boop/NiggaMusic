@@ -1876,7 +1876,7 @@ let visitorDataCache: { value: string; at: number } | null = null;
 const failedAudioCache = new Map<string, number>();
 const FAILED_AUDIO_TTL_MS = 3 * 60 * 1000;
 
-async function getPlayerYt(forceFresh = false): Promise<Innertube> {
+export async function getPlayerYt(forceFresh = false): Promise<Innertube> {
   const stale = Date.now() - ytPlayerClientCreatedAt > 15 * 60 * 1000;
   if (!ytPlayerClientPromise || forceFresh || stale) {
     const cookie = (process.env.YTM_COOKIE || process.env.YT_COOKIE || '').trim() || undefined;
@@ -2152,30 +2152,36 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
 
   let sawLoginBlock = false;
 
-  // Try lightweight InnerTube REST player first (zero JS player parsing overhead)
-  const restResult = await tryInnerTubeRestPlayer(videoId, key);
-  if (restResult.cached) {
-    ytConsecutiveLoginBlocks = 0;
-    ytDirectBlockedUntil = 0;
-    return restResult.cached;
-  }
-  if (restResult.loginBlocked) {
-    sawLoginBlock = true;
+  // When auth hints (cookies / PO token) are configured, try authenticated youtubei.js FIRST
+  // because it properly computes SAPISIDHASH for MWEB/WEB clients instead of wasting time on unauthenticated REST.
+  if (!hasAuthHints) {
+    const restResult = await tryInnerTubeRestPlayer(videoId, key);
+    if (restResult.cached) {
+      ytConsecutiveLoginBlocks = 0;
+      ytDirectBlockedUntil = 0;
+      return restResult.cached;
+    }
+    if (restResult.loginBlocked) {
+      sawLoginBlock = true;
+    }
   }
 
-  // Only invoke heavy Innertube player parser if REST wasn't explicitly login-blocked
+  // Invoke Innertube player when auth hints exist or REST wasn't explicitly login-blocked
   if (!sawLoginBlock || hasAuthHints) {
     try {
       const yt = await Promise.race([
         getPlayerYt(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
       ]);
       if (yt) {
-        for (const client of ['ANDROID', 'ANDROID_VR'] as const) {
+        const ytClients = hasAuthHints
+          ? (['MWEB', 'WEB', 'ANDROID'] as const)
+          : (['ANDROID', 'ANDROID_VR'] as const);
+        for (const client of ytClients) {
           try {
             const info = await Promise.race([
               yt.getBasicInfo(videoId, { client }),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2400)),
             ]);
             if (!info) continue;
             if (info.playability_status?.status !== 'OK') {
@@ -2211,6 +2217,15 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
       }
     } catch {
       ytPlayerClientPromise = null;
+    }
+  }
+
+  if (hasAuthHints) {
+    const restResult = await tryInnerTubeRestPlayer(videoId, key);
+    if (restResult.cached) {
+      ytConsecutiveLoginBlocks = 0;
+      ytDirectBlockedUntil = 0;
+      return restResult.cached;
     }
   }
 
