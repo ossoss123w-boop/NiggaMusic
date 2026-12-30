@@ -72,8 +72,9 @@ declare global {
 }
 
 const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
-const RESOLVE_TIMEOUT_MS = 8500;
-const STREAM_LOAD_TIMEOUT_MS = 12500;
+const RESOLVE_TIMEOUT_MS = 3500;
+const STREAM_LOAD_TIMEOUT_MS = 6500;
+const FAST_START_BUDGET_MS = 1800;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
 
@@ -317,6 +318,9 @@ export class ConvxAudioEngine {
     this.initWorkerClock();
     this.registerVisibilityListener();
     this.registerMediaSessionHandlers();
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      loadYouTubeIframeApi().catch(() => {});
+    }
   }
 
   private ensureAudioSessionPlayback(): void {
@@ -1300,12 +1304,20 @@ export class ConvxAudioEngine {
         }
       } else {
         this.setBuffering(true);
-        const resolved = await this.resolveTrackInBackground(song);
+        const resolvePromise = this.resolveTrackInBackground(song);
+        const hasKnownYtId = isValidYouTubeVideoId(song.videoId);
+        const resolved = hasKnownYtId
+          ? await Promise.race([
+              resolvePromise,
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), FAST_START_BUDGET_MS)),
+            ])
+          : await resolvePromise;
         if (token !== this.playToken || !this.isPlaying) return;
-        if (resolved.status === 'ready' && resolved.streamUrl) {
+        if (resolved && resolved.status === 'ready' && resolved.streamUrl) {
           this.playUrlOnSingleAudio(song, resolved.streamUrl, startAtSec, crossfadeSec, token);
         } else {
-          const ytVid = resolved.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
+          const ytVid =
+            resolved?.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
           await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
         }
       }

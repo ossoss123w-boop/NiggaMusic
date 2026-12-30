@@ -1116,6 +1116,111 @@ async function fetchYtmWebRemixSearch(query: string, params?: string): Promise<R
   }
 }
 
+function parseDurationSimple(text: string): number {
+  const parts = String(text || '')
+    .trim()
+    .split(':')
+    .map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+async function searchYouTubeVideosDirect(query: string): Promise<YtmTrack[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+  try {
+    const res = await fetchWithTimeout(
+      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': FETCH_HEADERS['User-Agent'],
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20241126.01.00',
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+          query: clean,
+          params: 'EgIQAQ%3D%3D',
+        }),
+      },
+      3000,
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      contents?: {
+        twoColumnSearchResultsRenderer?: {
+          primaryContents?: {
+            sectionListRenderer?: {
+              contents?: Array<{
+                itemSectionRenderer?: {
+                  contents?: Array<{
+                    videoRenderer?: {
+                      videoId?: string;
+                      title?: { runs?: Array<{ text?: string }> };
+                      ownerText?: {
+                        runs?: Array<{ text?: string; navigationEndpoint?: { browseEndpoint?: { browseId?: string } } }>;
+                      };
+                      lengthText?: { simpleText?: string };
+                      thumbnail?: { thumbnails?: Array<{ url?: string }> };
+                    };
+                  }>;
+                };
+              }>;
+            };
+          };
+        };
+      };
+    };
+
+    const sections = data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const out: YtmTrack[] = [];
+    for (const sec of sections) {
+      for (const item of sec.itemSectionRenderer?.contents || []) {
+        const vr = item.videoRenderer;
+        const vid = vr?.videoId || '';
+        if (!isValidVideoId(vid)) continue;
+        const title = (vr?.title?.runs || []).map((r) => r.text || '').join('').trim();
+        if (!title) continue;
+        const ownerRun = vr?.ownerText?.runs?.[0];
+        const author =
+          (vr?.ownerText?.runs || []).map((r) => r.text || '').join('').replace(/\s*-\s*Topic$/i, '').trim() ||
+          'YouTube Music';
+        const durSec = parseDurationSimple(vr?.lengthText?.simpleText || '');
+        if (durSec > 1800) continue;
+        const thumbs = vr?.thumbnail?.thumbnails || [];
+        const art =
+          upgradeThumb(thumbs[thumbs.length - 1]?.url || thumbs[0]?.url, 544) ||
+          `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+        out.push({
+          id: `ytm-${vid}`,
+          videoId: vid,
+          title,
+          artist: author,
+          artistId: ownerRun?.navigationEndpoint?.browseEndpoint?.browseId || `ytm-art-${vid}`,
+          album: 'YouTube Music',
+          albumId: `ytm-alb-${vid}`,
+          durationSec: durSec > 0 ? durSec : 200,
+          artworkUrl: art,
+          source: 'ytm',
+        });
+        if (out.length >= 16) return out;
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'artists' | 'playlists' = 'all') {
   const cleanQuery = query.trim();
   if (!cleanQuery) return { songs: [], albums: [], artists: [], playlists: [] };
@@ -1384,7 +1489,11 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
     return { songs: localSongs, albums: localAlbums, artists: localArtists, playlists: localPlaylists };
   };
 
-  // Start resilient Piped + Deezer searches immediately in parallel alongside fast YTM check
+  // Start resilient direct YouTube + Piped + Deezer searches immediately in parallel alongside fast YTM check
+  const ytDirectPromise =
+    scope === 'all' || scope === 'songs'
+      ? searchYouTubeVideosDirect(cleanQuery).catch((): YtmTrack[] => [])
+      : Promise.resolve([] as YtmTrack[]);
   const pipedPromise = searchPipedCatalog(cleanQuery, scope).catch((): SearchBucket => ({ songs: [], albums: [], artists: [], playlists: [] }));
   const deezerPromise = searchDeezerCatalog(cleanQuery, scope).catch((): SearchBucket => ({ songs: [], albums: [], artists: [], playlists: [] }));
 
@@ -1392,7 +1501,7 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
   if (Date.now() >= ytmSearchBlockedUntil) {
     directResult = await Promise.race([
       tryYtmDirect(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3800)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3200)),
     ]);
     if (!directResult) {
       // YTM is being tarpitted/slow in this edge region — bypass it for 3 minutes
@@ -1401,6 +1510,14 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
   }
 
   if (directResult) {
+    if ((scope === 'all' || scope === 'songs') && directResult.songs.length === 0) {
+      const ytFallbackSongs = await ytDirectPromise;
+      for (const t of ytFallbackSongs) {
+        if (!directResult.songs.some((s) => s.videoId === t.videoId)) {
+          directResult.songs.push(t);
+        }
+      }
+    }
     const result = directResult;
     ytmSearchCache.set(cacheKey, { data: result, at: Date.now() });
     if (ytmSearchCache.size > 100) {
@@ -1410,15 +1527,15 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
     return result;
   }
 
-  const [piped, deezer] = await Promise.all([pipedPromise, deezerPromise]);
+  const [ytDirectSongs, piped, deezer] = await Promise.all([ytDirectPromise, pipedPromise, deezerPromise]);
 
-  // Merge Piped (real YouTube IDs) + Deezer (exact catalog relevance & worldwide availability)
+  // Merge direct YouTube (always real 11-char IDs) + Piped + Deezer (only if YouTube/Piped found nothing)
   const normQ = normalizeText(cleanQuery);
   const trackKeys = new Set<string>();
   const trackMatchScore = (t: YtmTrack): number => {
     const nt = normalizeText(t.title);
     const na = normalizeText(t.artist);
-    let score = isValidVideoId(t.videoId) ? 2 : 0;
+    let score = isValidVideoId(t.videoId) ? 4 : 0;
     if (nt === normQ) score += 20;
     else if (nt.startsWith(normQ)) score += 12;
     else if (nt.includes(normQ)) score += 7;
@@ -1428,16 +1545,18 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
     return score;
   };
 
-  for (const t of piped.songs) {
+  for (const t of [...piped.songs, ...ytDirectSongs]) {
     const tk = `${normalizeText(t.title)}::${normalizeText(t.artist.split(',')[0] || t.artist)}`;
     trackKeys.add(tk);
     addTrack(t);
   }
-  for (const t of deezer.songs) {
-    const tk = `${normalizeText(t.title)}::${normalizeText(t.artist.split(',')[0] || t.artist)}`;
-    if (!trackKeys.has(tk)) {
-      trackKeys.add(tk);
-      addTrack(t);
+  if (songs.length === 0) {
+    for (const t of deezer.songs) {
+      const tk = `${normalizeText(t.title)}::${normalizeText(t.artist.split(',')[0] || t.artist)}`;
+      if (!trackKeys.has(tk)) {
+        trackKeys.add(tk);
+        addTrack(t);
+      }
     }
   }
   songs.sort((a, b) => trackMatchScore(b) - trackMatchScore(a));
@@ -1667,7 +1786,7 @@ async function getYtmAlbum(browseId: string) {
     const title = alb.title || 'Album';
     const art = alb.cover_xl || alb.cover_big || '';
     const artistName = alb.artist?.name || 'Artist';
-    const tracks: YtmTrack[] = (alb.tracks?.data || [])
+    const rawTracks: YtmTrack[] = (alb.tracks?.data || [])
       .filter((t) => t.id && t.title)
       .map((t) => ({
         id: `dz-${t.id}`,
@@ -1682,6 +1801,22 @@ async function getYtmAlbum(browseId: string) {
         explicit: Boolean(t.explicit_lyrics),
         source: 'ytm',
       }));
+
+    // Pre-resolve YouTube videoIds for album tracks in parallel so clicking tracks starts immediately
+    const tracks = await Promise.all(
+      rawTracks.slice(0, 20).map(async (tr) => {
+        const ytVid = await resolveYouTubeVideoId({
+          videoId: tr.videoId,
+          title: tr.title,
+          artist: tr.artist,
+        }).catch(() => '');
+        return isValidVideoId(ytVid) ? { ...tr, id: `ytm-${ytVid}`, videoId: ytVid } : tr;
+      }),
+    );
+    if (rawTracks.length > 20) {
+      tracks.push(...rawTracks.slice(20));
+    }
+
     return {
       id: browseId,
       title,
@@ -2270,12 +2405,6 @@ async function tryInnerTubeRestPlayerUrl(videoId: string): Promise<ResolvedStrea
       ua: 'com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip',
       extra: { androidSdkVersion: 34, osName: 'Android', osVersion: '14' },
     },
-    {
-      name: 'ANDROID_VR',
-      version: '1.60.19',
-      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip',
-      extra: { deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12L', androidSdkVersion: 32 },
-    },
   ];
 
   for (const c of clients) {
@@ -2313,7 +2442,7 @@ async function tryInnerTubeRestPlayerUrl(videoId: string): Promise<ResolvedStrea
           headers,
           body: JSON.stringify(body),
         },
-        3800,
+        2600,
       );
       if (!res.ok) continue;
       const json = (await res.json()) as {
@@ -2357,36 +2486,45 @@ async function tryYoutubeDirectUrl(videoId: string): Promise<ResolvedStreamTarge
 
   let sawLoginBlock = false;
   try {
-    const yt = await getPlayerYt();
-    for (const client of ['ANDROID', 'IOS', 'ANDROID_VR', 'TV', 'YTMUSIC'] as const) {
-      try {
-        const info = await yt.getBasicInfo(videoId, { client });
-        if (info.playability_status?.status !== 'OK') {
-          if (info.playability_status?.status === 'LOGIN_REQUIRED') sawLoginBlock = true;
-          continue;
+    const yt = await Promise.race([
+      getPlayerYt(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
+    ]);
+    if (yt) {
+      for (const client of ['ANDROID', 'ANDROID_VR'] as const) {
+        try {
+          const info = await Promise.race([
+            yt.getBasicInfo(videoId, { client }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2400)),
+          ]);
+          if (!info) continue;
+          if (info.playability_status?.status !== 'OK') {
+            if (info.playability_status?.status === 'LOGIN_REQUIRED') sawLoginBlock = true;
+            continue;
+          }
+          const fmts = (info.streaming_data?.adaptive_formats || [])
+            .filter((f) => f.has_audio && !f.has_video)
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+          if (fmts.length === 0) continue;
+          const preferred = fmts.find((f) => f.mime_type?.includes('mp4')) || fmts[0];
+          const streamUrl =
+            (typeof preferred.url === 'string' && preferred.url.startsWith('http') ? preferred.url : '') ||
+            (await preferred.decipher(yt.session.player).catch(() => ''));
+          if (streamUrl && (await probeStreamUrl(streamUrl))) {
+            ytConsecutiveLoginBlocks = 0;
+            ytDirectBlockedUntil = 0;
+            const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
+            return {
+              url: streamUrl,
+              mimeType: isMp4 ? 'audio/mp4' : 'audio/webm',
+              provider: 'YouTube Music Direct',
+              isPreview: false,
+              resolvedAt: Date.now(),
+            };
+          }
+        } catch {
+          // try next client
         }
-        const fmts = (info.streaming_data?.adaptive_formats || [])
-          .filter((f) => f.has_audio && !f.has_video)
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        if (fmts.length === 0) continue;
-        const preferred = fmts.find((f) => f.mime_type?.includes('mp4')) || fmts[0];
-        const streamUrl =
-          (typeof preferred.url === 'string' && preferred.url.startsWith('http') ? preferred.url : '') ||
-          (await preferred.decipher(yt.session.player).catch(() => ''));
-        if (streamUrl && (await probeStreamUrl(streamUrl))) {
-          ytConsecutiveLoginBlocks = 0;
-          ytDirectBlockedUntil = 0;
-          const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
-          return {
-            url: streamUrl,
-            mimeType: isMp4 ? 'audio/mp4' : 'audio/webm',
-            provider: 'YouTube Music Direct',
-            isPreview: false,
-            resolvedAt: Date.now(),
-          };
-        }
-      } catch {
-        // try next client
       }
     }
   } catch {
@@ -2402,8 +2540,8 @@ async function tryYoutubeDirectUrl(videoId: string): Promise<ResolvedStreamTarge
 
   if (sawLoginBlock && !hasAuthHints) {
     ytConsecutiveLoginBlocks += 1;
-    if (ytConsecutiveLoginBlocks >= 3) {
-      ytDirectBlockedUntil = Date.now() + 60 * 1000;
+    if (ytConsecutiveLoginBlocks >= 2) {
+      ytDirectBlockedUntil = Date.now() + 5 * 60 * 1000;
       ytPlayerClientPromise = null;
     }
   }
@@ -2747,6 +2885,8 @@ function makeTrackCacheKey(videoId: string, title: string, artist: string): stri
   return `${title.toLowerCase().trim()}::${artist.toLowerCase().trim()}`;
 }
 
+const resolvedVideoIdCache = new Map<string, { videoId: string; at: number }>();
+
 async function resolveYouTubeVideoId(params: {
   videoId: string;
   title: string;
@@ -2754,19 +2894,52 @@ async function resolveYouTubeVideoId(params: {
 }): Promise<string> {
   if (isValidVideoId(params.videoId)) return params.videoId;
   if (!params.title) return '';
+
   const cleanArtist = splitArtists(params.artist)[0] || params.artist.trim();
+  const cacheKey = `${params.title.toLowerCase().trim()}::${cleanArtist.toLowerCase().trim()}`;
+  const cached = resolvedVideoIdCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) {
+    return cached.videoId;
+  }
+
   const q = `${cleanArtist} ${params.title}`.trim();
   try {
-    const res = await searchYtm(q, 'songs');
-    const match =
-      res.songs.find(
-        (s) =>
-          isValidVideoId(s.videoId) &&
-          !hasUnwantedModifier(s.title, params.title, s.artist, params.artist) &&
-          tokenContainment(s.title, params.title) >= 0.65 &&
-          hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist).matched,
-      ) || res.songs.find((s) => isValidVideoId(s.videoId));
-    return match && isValidVideoId(match.videoId) ? match.videoId : '';
+    const [ytmAll, ytDirect] = await Promise.all([
+      searchYtm(q, 'all').catch(() => ({ songs: [] as YtmTrack[] })),
+      searchYouTubeVideosDirect(q).catch(() => [] as YtmTrack[]),
+    ]);
+
+    const pool = [...ytmAll.songs, ...ytDirect].filter((s) => isValidVideoId(s.videoId));
+    let bestId = '';
+    let bestScore = -1;
+
+    for (const s of pool) {
+      if (hasUnwantedModifier(s.title, params.title, s.artist, params.artist)) continue;
+      const tContain = tokenContainment(s.title, params.title);
+      const tOverlap = tokenOverlap(s.title, params.title);
+      const artistCheck = hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist);
+      if (tContain < 0.6 || !artistCheck.matched) continue;
+
+      const lowerTitle = s.title.toLowerCase();
+      const lyricPenalty =
+        /\b(letra|lyrics)\b/i.test(lowerTitle) && !/\b(letra|lyrics)\b/i.test(params.title) ? 0.6 : 0;
+      const officialBoost = hasValidArtistMatch(s.artist, params.artist).matched ? 0.8 : 0;
+      const score = tContain * 2 + tOverlap + artistCheck.score + officialBoost - lyricPenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = s.videoId;
+      }
+    }
+
+    if (isValidVideoId(bestId)) {
+      resolvedVideoIdCache.set(cacheKey, { videoId: bestId, at: Date.now() });
+      if (resolvedVideoIdCache.size > 400) {
+        const first = resolvedVideoIdCache.keys().next().value;
+        if (first) resolvedVideoIdCache.delete(first);
+      }
+      return bestId;
+    }
+    return '';
   } catch {
     return '';
   }
