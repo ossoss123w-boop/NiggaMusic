@@ -16,6 +16,7 @@ export interface DspConfig {
 export interface MediaSessionActions {
   onPlay: () => void;
   onPause: () => void;
+  onStop?: () => void;
   onNext: () => void;
   onPrev: () => void;
   onSeek: (sec: number) => void;
@@ -72,8 +73,8 @@ declare global {
 }
 
 const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
-const RESOLVE_TIMEOUT_MS = 10000;
-const STREAM_LOAD_TIMEOUT_MS = 12000;
+const RESOLVE_TIMEOUT_MS = 15000;
+const STREAM_LOAD_TIMEOUT_MS = 20000;
 const YT_STALL_TIMEOUT_MS = 6500;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
@@ -263,11 +264,13 @@ export class ConvxAudioEngine {
   private ytRecoveryInFlight = false;
   private ytHasStartedCurrentVideo = false;
 
-  // Queue & resolution cache (next 2 songs pre-resolved before `ended`)
+  // Queue & resolution cache (next 3 songs pre-resolved before `ended`)
   private upcomingSongs: Song[] = [];
   private resolvedCache = new Map<string, ResolvedTrackEntry>();
   private inFlightResolves = new Map<string, Promise<ResolvedTrackEntry>>();
   private resolveAbortControllers = new Set<AbortController>();
+  private brandedArtCache = new Map<string, string>();
+  private brandBadgeImgPromise: Promise<HTMLImageElement | null> | null = null;
 
   // Playback state & guards
   private readonly isIosDevice = detectIosDevice();
@@ -277,6 +280,8 @@ export class ConvxAudioEngine {
   private fallbackAttemptedToken = -1;
   private isAdvancing = false;
   private isUserPausing = false;
+  private isInternalAudioTransition = false;
+  private lastPositionSyncAt = 0;
   private streamLoadTimer: number | null = null;
   private pendingSeekHandler: (() => void) | null = null;
   private visibilityTimers: number[] = [];
@@ -297,6 +302,7 @@ export class ConvxAudioEngine {
   private onTimeUpdate?: (sec: number, durationSec?: number) => void;
   private onTrackEnded?: () => void;
   private onAutoAdvanced?: (nextSong: Song) => void;
+  private onPlayStateChange?: (playing: boolean) => void;
   private onBufferingChange?: (buffering: boolean) => void;
   private onError?: (msg: string) => void;
   private mediaActions?: MediaSessionActions;
@@ -307,6 +313,7 @@ export class ConvxAudioEngine {
       onTimeUpdate?: (sec: number, durationSec?: number) => void;
       onTrackEnded?: () => void;
       onAutoAdvanced?: (nextSong: Song) => void;
+      onPlayStateChange?: (playing: boolean) => void;
       onBufferingChange?: (buffering: boolean) => void;
       onError?: (msg: string) => void;
       mediaActions?: MediaSessionActions;
@@ -316,6 +323,7 @@ export class ConvxAudioEngine {
     this.onTimeUpdate = callbacks?.onTimeUpdate;
     this.onTrackEnded = callbacks?.onTrackEnded;
     this.onAutoAdvanced = callbacks?.onAutoAdvanced;
+    this.onPlayStateChange = callbacks?.onPlayStateChange;
     this.onBufferingChange = callbacks?.onBufferingChange;
     this.onError = callbacks?.onError;
     this.mediaActions = callbacks?.mediaActions;
@@ -323,7 +331,9 @@ export class ConvxAudioEngine {
     // Create ONE single persistent <audio> element for the entire app
     this.audioEl = new Audio();
     this.audioEl.preload = 'auto';
-    this.audioEl.crossOrigin = 'anonymous';
+    if (!this.isIosDevice) {
+      this.audioEl.crossOrigin = 'anonymous';
+    }
     this.audioEl.setAttribute('playsinline', '');
     this.audioEl.setAttribute('webkit-playsinline', '');
     this.audioEl.setAttribute('x-webkit-airplay', 'allow');
@@ -383,7 +393,91 @@ export class ConvxAudioEngine {
           Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
             ? this.audioEl.duration
             : this.currentSong.durationSec;
-        this.syncMediaPositionState(dur);
+        this.syncMediaPositionState(dur, true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'durationchange',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.onTimeUpdate?.(this.positionSec, dur);
+        this.syncMediaPositionState(dur, true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'seeked',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        this.positionSec = this.audioEl.currentTime || 0;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.onTimeUpdate?.(this.positionSec, dur);
+        this.syncMediaPositionState(dur, true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'ratechange',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.syncMediaPositionState(dur, true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'play',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        this.isPlaying = true;
+        this.isUserPausing = false;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.startClock();
+        this.updateMediaSessionMetadata(this.currentSong, true);
+        this.syncMediaPositionState(dur, true);
+        this.onPlayStateChange?.(true);
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'pause',
+      () => {
+        if (
+          this.isInternalAudioTransition ||
+          this.keepAliveActive ||
+          this.activePipeline === 'yt' ||
+          !this.currentSong ||
+          this.audioEl.ended
+        ) {
+          return;
+        }
+        this.isPlaying = false;
+        const dur =
+          Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+            ? this.audioEl.duration
+            : this.currentSong.durationSec;
+        this.updateMediaSessionMetadata(this.currentSong, false);
+        this.syncMediaPositionState(dur, true);
+        this.onPlayStateChange?.(false);
       },
       { signal },
     );
@@ -404,6 +498,23 @@ export class ConvxAudioEngine {
         this.clearStreamLoadTimer();
         this.setBuffering(false);
         this.ensureAudioSessionPlayback();
+        if (this.currentSong) {
+          const dur =
+            Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+              ? this.audioEl.duration
+              : this.currentSong.durationSec;
+          this.syncMediaPositionState(dur, true);
+        }
+      },
+      { signal },
+    );
+
+    this.audioEl.addEventListener(
+      'loadeddata',
+      () => {
+        if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.clearStreamLoadTimer();
+        this.setBuffering(false);
       },
       { signal },
     );
@@ -514,10 +625,7 @@ export class ConvxAudioEngine {
 
   private handleStreamFailure(song: Song, token: number): void {
     if (token !== this.playToken || !this.isPlaying) return;
-    if (this.fallbackAttemptedToken === token) {
-      this.advancePastFailedTrack(song);
-      return;
-    }
+    if (this.fallbackAttemptedToken === token || this.activePipeline === 'yt') return;
     this.fallbackAttemptedToken = token;
 
     // Never start YouTube IFrame when hidden/locked (iOS blocks IFrame in background)
@@ -652,7 +760,13 @@ export class ConvxAudioEngine {
 
     trySet('play', () => this.mediaActions?.onPlay());
     trySet('pause', () => this.mediaActions?.onPause());
-    trySet('stop', () => this.mediaActions?.onPause());
+    trySet('stop', () => {
+      if (this.mediaActions?.onStop) {
+        this.mediaActions.onStop();
+      } else {
+        void this.stop();
+      }
+    });
     trySet('nexttrack', () => this.mediaActions?.onNext());
     trySet('previoustrack', () => this.mediaActions?.onPrev());
     trySet('seekto', (details) => {
@@ -671,17 +785,186 @@ export class ConvxAudioEngine {
     });
   }
 
+  private loadHtmlImage(src: string, useCors: boolean): Promise<HTMLImageElement | null> {
+    if (typeof Image === 'undefined') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const img = new Image();
+      if (useCors) {
+        img.crossOrigin = 'anonymous';
+      }
+      const timer = window.setTimeout(() => {
+        img.onload = null;
+        img.onerror = null;
+        resolve(null);
+      }, 4500);
+      img.onload = () => {
+        window.clearTimeout(timer);
+        resolve(img);
+      };
+      img.onerror = () => {
+        window.clearTimeout(timer);
+        resolve(null);
+      };
+      img.src = src;
+    });
+  }
+
+  private getBrandBadgeImage(): Promise<HTMLImageElement | null> {
+    if (!this.brandBadgeImgPromise) {
+      const iconHref =
+        typeof window !== 'undefined'
+          ? new URL('/pwa-192x192.png', window.location.origin).href
+          : '/pwa-192x192.png';
+      this.brandBadgeImgPromise = this.loadHtmlImage(iconHref, false);
+    }
+    return this.brandBadgeImgPromise;
+  }
+
+  private async generateBrandedMediaArtworkUrl(song: Song): Promise<string | null> {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return null;
+    const cacheKey = song.artworkUrl || '__default_ngaf__';
+    const existing = this.brandedArtCache.get(cacheKey);
+    if (existing) return existing;
+
+    const badgeImgPromise = this.getBrandBadgeImage();
+    let coverImg: HTMLImageElement | null = null;
+
+    if (song.artworkUrl) {
+      let resolvedUrl = song.artworkUrl;
+      try {
+        resolvedUrl = new URL(song.artworkUrl, window.location.origin).href;
+      } catch {
+        resolvedUrl = song.artworkUrl;
+      }
+      const isSameOriginOrLocal =
+        resolvedUrl.startsWith(window.location.origin) ||
+        resolvedUrl.startsWith('blob:') ||
+        resolvedUrl.startsWith('data:');
+
+      coverImg = await this.loadHtmlImage(resolvedUrl, !isSameOriginOrLocal);
+      if (!coverImg && /^https:\/\//i.test(resolvedUrl) && !isSameOriginOrLocal) {
+        coverImg = await this.loadHtmlImage(
+          apiUrl(`/api/artwork?url=${encodeURIComponent(resolvedUrl)}`),
+          false,
+        );
+      }
+    }
+
+    const badgeImg = await badgeImgPromise;
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 512;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    // 1. Background / Center-cropped track cover
+    if (coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
+      const sw = coverImg.naturalWidth;
+      const sh = coverImg.naturalHeight;
+      const scale = Math.max(512 / sw, 512 / sh);
+      const dw = sw * scale;
+      const dh = sh * scale;
+      ctx.drawImage(coverImg, (512 - dw) / 2, (512 - dh) / 2, dw, dh);
+    } else {
+      const grad = ctx.createLinearGradient(0, 0, 512, 512);
+      grad.addColorStop(0, '#18181f');
+      grad.addColorStop(0.55, '#111116');
+      grad.addColorStop(1, '#2b0b13');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 512, 512);
+      if (badgeImg) {
+        ctx.drawImage(badgeImg, 96, 96, 320, 320);
+      }
+    }
+
+    // 2. Subtle bottom-right contrast vignette so the app icon stands out clearly
+    const shadowGrad = ctx.createRadialGradient(440, 440, 20, 440, 440, 175);
+    shadowGrad.addColorStop(0, 'rgba(0,0,0,0.72)');
+    shadowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = shadowGrad;
+    ctx.fillRect(256, 256, 256, 256);
+
+    // 3. Draw official app brand corner badge (NGAF logo)
+    if (badgeImg && (coverImg || !song.artworkUrl)) {
+      const size = 104;
+      const x = 512 - size - 22;
+      const y = 512 - size - 22;
+      const r = 24;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 5;
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + size, y, x + size, y + size, r);
+      ctx.arcTo(x + size, y + size, x, y + size, r);
+      ctx.arcTo(x, y + size, x, y, r);
+      ctx.arcTo(x, y, x + size, y, r);
+      ctx.closePath();
+      ctx.fillStyle = '#09090B';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + size, y, x + size, y + size, r);
+      ctx.arcTo(x + size, y + size, x, y + size, r);
+      ctx.arcTo(x, y + size, x, y, r);
+      ctx.arcTo(x, y, x + size, y, r);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(badgeImg, x + 6, y + 6, size - 12, size - 12);
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + size, y, x + size, y + size, r);
+      ctx.arcTo(x + size, y + size, x, y + size, r);
+      ctx.arcTo(x, y + size, x, y, r);
+      ctx.arcTo(x, y, x + size, y, r);
+      ctx.closePath();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(250, 45, 72, 0.9)';
+      ctx.stroke();
+    }
+
+    try {
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      this.brandedArtCache.set(cacheKey, dataUrl);
+      if (this.brandedArtCache.size > 50) {
+        const oldest = this.brandedArtCache.keys().next().value;
+        if (oldest) this.brandedArtCache.delete(oldest);
+      }
+      return dataUrl;
+    } catch {
+      return null;
+    }
+  }
+
   public updateMediaSessionMetadata(song: Song | null, playing: boolean): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     ms.playbackState = song ? (playing ? 'playing' : 'paused') : 'none';
     if (!song) return;
 
+    const albumLabel = song.album && song.album !== 'NGAF' ? `${song.album} · NGAF` : 'NGAF';
+    const artKey = song.artworkUrl || '__default_ngaf__';
+    const cachedBranded = this.brandedArtCache.get(artKey);
+
     let artHref = song.artworkUrl || '/pwa-512x512.png';
     try {
       artHref = new URL(artHref, window.location.origin).href;
     } catch {
       artHref = '/pwa-512x512.png';
+    }
+
+    let brandIconHref = '/pwa-512x512.png';
+    try {
+      brandIconHref = new URL('/pwa-512x512.png', window.location.origin).href;
+    } catch {
+      brandIconHref = '/pwa-512x512.png';
     }
 
     const lowerArt = artHref.split('?')[0].toLowerCase();
@@ -693,39 +976,74 @@ export class ConvxAudioEngine {
           ? 'image/jpeg'
           : undefined;
 
-    try {
-      ms.metadata = new MediaMetadata({
-        title: song.title,
-        artist: song.artist,
-        album: song.album || 'NGAF',
-        artwork: [
+    const initialArtwork: MediaImage[] = cachedBranded
+      ? [{ src: cachedBranded, sizes: '512x512', type: 'image/jpeg' }]
+      : [
           ...(mimeType
             ? [
-                { src: artHref, sizes: '96x96', type: mimeType },
                 { src: artHref, sizes: '192x192', type: mimeType },
                 { src: artHref, sizes: '512x512', type: mimeType },
               ]
             : [
-                { src: artHref, sizes: '96x96' },
                 { src: artHref, sizes: '192x192' },
                 { src: artHref, sizes: '512x512' },
               ]),
-        ],
+          { src: brandIconHref, sizes: '512x512', type: 'image/png' },
+        ];
+
+    try {
+      ms.metadata = new MediaMetadata({
+        title: song.title,
+        artist: song.artist,
+        album: albumLabel,
+        artwork: initialArtwork,
       });
     } catch {
       // ignore on unsupported browsers
     }
+
+    if (!cachedBranded) {
+      const targetSongId = song.id;
+      void this.generateBrandedMediaArtworkUrl(song).then((brandedDataUrl) => {
+        if (!brandedDataUrl || this.currentSong?.id !== targetSongId) return;
+        try {
+          ms.metadata = new MediaMetadata({
+            title: song.title,
+            artist: song.artist,
+            album: albumLabel,
+            artwork: [{ src: brandedDataUrl, sizes: '512x512', type: 'image/jpeg' }],
+          });
+          this.syncMediaPositionState(song.durationSec, true);
+        } catch {
+          // ignore
+        }
+      });
+    }
   }
 
-  private syncMediaPositionState(durationSec: number): void {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  private syncMediaPositionState(durationSec: number, force = false): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !this.currentSong) return;
     if (!('setPositionState' in navigator.mediaSession)) return;
-    if (!Number.isFinite(durationSec) || durationSec <= 0) return;
+
+    const audioDur =
+      Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0 ? this.audioEl.duration : 0;
+    const candidateDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+    const dur = Math.max(audioDur, candidateDur, this.currentSong.durationSec || 0);
+    if (!(dur > 0)) return;
+
+    const now = Date.now();
+    if (!force && now - this.lastPositionSyncAt < 950) return;
+    this.lastPositionSyncAt = now;
+
+    const playbackRate = this.isPlaying
+      ? Math.max(0.25, Math.min(4, this.isIosDevice ? 1 : this.dsp.playbackRate || 1))
+      : 0;
+
     try {
       navigator.mediaSession.setPositionState({
-        duration: durationSec,
-        playbackRate: Math.max(0.25, Math.min(4, this.dsp.playbackRate || 1)),
-        position: Math.max(0, Math.min(durationSec, this.positionSec || 0)),
+        duration: dur,
+        playbackRate,
+        position: Math.max(0, Math.min(dur, this.positionSec || 0)),
       });
     } catch {
       // ignore invalid position state errors
@@ -1039,7 +1357,7 @@ export class ConvxAudioEngine {
     const queueList = [nextSong, secondNextSong, thirdNextSong].filter((s): s is Song => Boolean(s));
     this.upcomingSongs = queueList;
 
-    for (const candidate of queueList.slice(0, 2)) {
+    for (const candidate of queueList) {
       if (!candidate.localObjectUrl && !candidate.streamUrl) {
         void this.resolveTrackInBackground(candidate);
       }
@@ -1051,6 +1369,9 @@ export class ConvxAudioEngine {
   }
 
   private startKeepAliveOnSingleAudio(): void {
+    // On iOS WKWebView/Chrome, a looping silent <audio> competes with YouTube iframe for AVAudioSession focus,
+    // causing repeated pause/resume cycles until YT stops. Only use silent keep-alive on non-iOS browsers.
+    if (this.isIosDevice) return;
     if (!this.ytKeepAliveUrl) {
       this.ytKeepAliveUrl = createSilentKeepAliveWavUrl();
     }
@@ -1122,8 +1443,13 @@ export class ConvxAudioEngine {
     this.clearPendingSeekHandler();
     if (this.audioEl.getAttribute('data-convx-url') !== streamUrl) {
       this.setBuffering(true);
-      this.audioEl.setAttribute('data-convx-url', streamUrl);
-      this.audioEl.src = streamUrl;
+      this.isInternalAudioTransition = true;
+      try {
+        this.audioEl.setAttribute('data-convx-url', streamUrl);
+        this.audioEl.src = streamUrl;
+      } finally {
+        this.isInternalAudioTransition = false;
+      }
       if (startAtSec > 0) {
         const targetSec = Math.max(0, startAtSec);
         const applySeek = () => {
@@ -1149,7 +1475,10 @@ export class ConvxAudioEngine {
       }
     }
 
-    this.audioEl.playbackRate = this.dsp.playbackRate;
+    const targetRate = this.isIosDevice ? 1 : this.dsp.playbackRate;
+    if (Math.abs(this.audioEl.playbackRate - targetRate) > 0.001) {
+      this.audioEl.playbackRate = targetRate;
+    }
     this.startStreamLoadWatchdog(song, token);
 
     if (crossfadeSec > 0 && this.activePipeline === 'dsp' && this.ctx && this.inputBus) {
@@ -1161,7 +1490,7 @@ export class ConvxAudioEngine {
 
     void this.audioEl.play().catch((err: unknown) => {
       if ((err as { name?: string })?.name === 'AbortError') return;
-      if (token === this.playToken && this.isPlaying) {
+      if (token === this.playToken && this.isPlaying && this.fallbackAttemptedToken !== token) {
         this.markTrackFailed(song);
         this.handleStreamFailure(song, token);
       }
@@ -1481,6 +1810,7 @@ export class ConvxAudioEngine {
     this.onTimeUpdate?.(this.positionSec, song.durationSec);
     this.ensureAudioSessionPlayback();
     this.updateMediaSessionMetadata(song, true);
+    this.syncMediaPositionState(song.durationSec, true);
 
     const directUrl = song.localObjectUrl || song.streamUrl;
     if (directUrl) {
@@ -1540,6 +1870,50 @@ export class ConvxAudioEngine {
     this.stopYouTubePlayer();
     this.stopClock();
     this.updateMediaSessionMetadata(this.currentSong, false);
+    if (this.currentSong) {
+      this.syncMediaPositionState(this.currentSong.durationSec, true);
+    }
+  }
+
+  public async stop(): Promise<void> {
+    ++this.playToken;
+    this.isUserPausing = true;
+    this.isPlaying = false;
+    this.clearTrackTimers();
+    this.stopClock();
+    this.stopYouTubePlayer(false);
+
+    this.isInternalAudioTransition = true;
+    try {
+      this.audioEl.pause();
+      this.audioEl.removeAttribute('data-convx-url');
+      this.audioEl.removeAttribute('src');
+      this.audioEl.load();
+    } finally {
+      this.isInternalAudioTransition = false;
+    }
+
+    this.positionSec = 0;
+    this.stepIndex = 0;
+    this.setBuffering(false);
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      const ms = navigator.mediaSession;
+      ms.playbackState = 'none';
+      try {
+        ms.metadata = null;
+      } catch {
+        // ignore
+      }
+      try {
+        (ms as unknown as { setPositionState?: (state?: MediaPositionState) => void }).setPositionState?.();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.onTimeUpdate?.(0, this.currentSong?.durationSec);
+    this.onPlayStateChange?.(false);
   }
 
   public async resume(): Promise<void> {
@@ -1550,6 +1924,7 @@ export class ConvxAudioEngine {
     this.lastTickMs = performance.now();
     this.ensureAudioSessionPlayback();
     this.updateMediaSessionMetadata(this.currentSong, true);
+    this.syncMediaPositionState(this.currentSong.durationSec, true);
 
     if (this.activePipeline === 'yt') {
       if (this.ytPlayer && this.ytPlayerReady) {
@@ -1570,10 +1945,14 @@ export class ConvxAudioEngine {
 
     const streamUrl = buildSongStreamUrl(this.currentSong);
     if (streamUrl) {
+      if (!this.audioEl.getAttribute('data-convx-url') || !this.audioEl.src) {
+        await this.loadAndPlay(this.currentSong, this.positionSec, 0);
+        return;
+      }
       if (this.activePipeline === 'dsp' && this.ctx?.state === 'suspended') {
         await this.ctx.resume().catch(() => {});
       }
-      this.audioEl.playbackRate = this.dsp.playbackRate;
+      this.audioEl.playbackRate = this.isIosDevice ? 1 : this.dsp.playbackRate;
       this.audioEl.volume = this.mediaSource ? 1 : clamp01(this.dsp.volume);
       await this.audioEl.play().catch(() => {});
     } else {
@@ -1765,18 +2144,26 @@ export class ConvxAudioEngine {
       if (this.audioEl.getAttribute('data-convx-url') === nextUrl && this.audioEl.readyState >= 1) {
         this.audioEl.currentTime = 0;
       } else {
-        this.audioEl.setAttribute('data-convx-url', nextUrl);
-        this.audioEl.src = nextUrl;
+        this.isInternalAudioTransition = true;
+        try {
+          this.audioEl.setAttribute('data-convx-url', nextUrl);
+          this.audioEl.src = nextUrl;
+        } finally {
+          this.isInternalAudioTransition = false;
+        }
       }
-      this.audioEl.playbackRate = this.dsp.playbackRate;
+      const targetRate = this.isIosDevice ? 1 : this.dsp.playbackRate;
+      if (Math.abs(this.audioEl.playbackRate - targetRate) > 0.001) {
+        this.audioEl.playbackRate = targetRate;
+      }
       this.audioEl.volume = this.mediaSource ? 1 : clamp01(this.dsp.volume);
       this.startStreamLoadWatchdog(candidate, nextToken);
 
       this.updateMediaSessionMetadata(candidate, true);
-      this.syncMediaPositionState(candidate.durationSec);
+      this.syncMediaPositionState(candidate.durationSec, true);
       void this.audioEl.play().catch((err: unknown) => {
         if ((err as { name?: string })?.name === 'AbortError') return;
-        if (nextToken === this.playToken && this.isPlaying) {
+        if (nextToken === this.playToken && this.isPlaying && this.fallbackAttemptedToken !== nextToken) {
           this.markTrackFailed(candidate, cached?.resolvedVideoId);
           this.handleStreamFailure(candidate, nextToken);
         }

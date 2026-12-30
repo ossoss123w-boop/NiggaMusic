@@ -222,6 +222,76 @@ async function startServer() {
     }
   });
 
+  // Safe CORS-enabled artwork proxy for MediaSession branded notification compositing
+  app.get('/api/artwork', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim().slice(0, 900);
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing url' });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Invalid url' });
+      return;
+    }
+
+    const allowedHosts = [
+      'ytimg.com',
+      'ggpht.com',
+      'googleusercontent.com',
+      'scdn.co',
+      'spotifycdn.com',
+      'dzcdn.net',
+      'sndcdn.com',
+      'audius.co',
+      'mzstatic.com',
+      'jiosaavn.com',
+      'saavncdn.com',
+      'wikimedia.org',
+      'discogs.com',
+    ];
+    const host = parsed.hostname.toLowerCase();
+    const isAllowed = allowedHosts.some((domain) => host === domain || host.endsWith(`.${domain}`));
+    if (parsed.protocol !== 'https:' || !isAllowed) {
+      res.status(400).json({ error: 'Disallowed artwork host' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Accept: 'image/*,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      const contentType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!upstream.ok || !contentType.startsWith('image/')) {
+        res.status(502).json({ error: 'Upstream artwork unavailable' });
+        return;
+      }
+      const lenHeader = Number(upstream.headers.get('content-length') || 0);
+      if (lenHeader > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'Artwork too large' });
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length === 0 || buf.length > 5 * 1024 * 1024) {
+        res.status(502).json({ error: 'Invalid artwork payload' });
+        return;
+      }
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'Failed to proxy artwork' });
+    }
+  });
+
   // Universal Playlist Importer: Step 1 (extract full tracklist from any platform URL)
   app.post('/api/playlist/extract', async (req, res) => {
     const rawUrl = String(req.body?.url || '').trim().slice(0, 1200);
@@ -295,14 +365,19 @@ async function startServer() {
     ]);
 
     const effectiveId = resolvedVideoId || id;
+    const streamId = id || effectiveId;
     if (cached) {
+      const sp = new URLSearchParams({ id: streamId });
+      if (title) sp.set('title', title);
+      if (artist) sp.set('artist', artist);
+      if (durationSec > 0) sp.set('duration', String(Math.round(durationSec)));
       res.json({
         ok: true,
         id,
         videoId: effectiveId,
         resolvedVideoId: effectiveId,
         ready: true,
-        streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
+        streamUrl: `/api/stream?${sp.toString()}`,
         provider: cached.provider,
         isPreview: cached.isPreview,
       });
@@ -363,12 +438,17 @@ async function startServer() {
           resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null),
         ]);
         const effectiveId = resolvedVideoId || videoId;
+        const streamId = videoId || effectiveId;
+        const sp = new URLSearchParams({ id: streamId });
+        if (title) sp.set('title', title);
+        if (artist) sp.set('artist', artist);
+        if (durationSec > 0) sp.set('duration', String(Math.round(durationSec)));
         return cached
           ? {
               videoId,
               resolvedVideoId: effectiveId,
               ready: true,
-              streamUrl: `/api/stream?id=${encodeURIComponent(effectiveId)}`,
+              streamUrl: `/api/stream?${sp.toString()}`,
               provider: cached.provider,
               isPreview: cached.isPreview,
             }
@@ -417,7 +497,9 @@ async function startServer() {
         return;
       }
       const stream = fs.createReadStream(meta.filePath, streamOpts);
-      req.on('close', () => stream.destroy());
+      res.on('close', () => {
+        if (!res.writableFinished) stream.destroy();
+      });
       stream.on('error', () => {
         if (!res.headersSent) res.status(500).end();
         else res.end();

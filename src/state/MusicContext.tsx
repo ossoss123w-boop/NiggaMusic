@@ -232,6 +232,7 @@ interface MusicContextValue {
   // Playback controls
   playSong: (song: Song, queueContext?: Song[]) => void;
   togglePlayPause: () => void;
+  stopPlayback: () => void;
   nextTrack: (fromAutoEnd?: boolean) => void;
   prevTrack: () => void;
   seek: (sec: number) => void;
@@ -549,6 +550,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const nextTrackRef = useRef<(fromAutoEnd?: boolean) => void>(() => {});
   const prevTrackRef = useRef<() => void>(() => {});
   const togglePlayRef = useRef<(forcePlay?: boolean) => void>(() => {});
+  const stopPlaybackRef = useRef<() => void>(() => {});
   const seekRef = useRef<(sec: number) => void>(() => {});
   const autoAdvancedRef = useRef<(nextSong: Song) => void>(() => {});
   const speedResetTimerRef = useRef<number | null>(null);
@@ -585,11 +587,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         },
         onTrackEnded: () => nextTrackRef.current(true),
         onAutoAdvanced: (nextSong) => autoAdvancedRef.current(nextSong),
+        onPlayStateChange: (playing) => setIsPlaying(playing),
         onBufferingChange: (b) => setIsBuffering(b),
         onError: (msg) => showToast(msg),
         mediaActions: {
           onPlay: () => togglePlayRef.current(true),
           onPause: () => togglePlayRef.current(false),
+          onStop: () => stopPlaybackRef.current(),
           onNext: () => nextTrackRef.current(false),
           onPrev: () => prevTrackRef.current(),
           onSeek: (sec) => seekRef.current(sec),
@@ -1222,6 +1226,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     togglePlayRef.current = (forcePlay) => togglePlayPause(forcePlay);
   }, [togglePlayPause]);
+
+  const stopPlayback = useCallback(() => {
+    flushActiveListenSeconds();
+    if (speedResetTimerRef.current !== null) {
+      window.clearTimeout(speedResetTimerRef.current);
+      speedResetTimerRef.current = null;
+    }
+    autoDjRateActiveRef.current = false;
+    void engineRef.current?.stop();
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setCurrentTimeSec(0);
+    setActiveDjPlan(null);
+    showToast('Reproducción detenida');
+    if (room.roomCode && (room.role === 'host' || room.controlMode === 'everyone')) {
+      broadcastRoomEvent('TOGGLE_PLAY', { roomCode: room.roomCode, isPlaying: false, by: room.username });
+    }
+  }, [flushActiveListenSeconds, showToast, room, broadcastRoomEvent]);
+
+  useEffect(() => {
+    stopPlaybackRef.current = stopPlayback;
+  }, [stopPlayback]);
 
   const seek = useCallback((sec: number) => {
     engineRef.current?.seek(sec);
@@ -2023,6 +2049,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         refreshPersonalizedFeed,
         playSong,
         togglePlayPause: () => togglePlayPause(),
+        stopPlayback,
         nextTrack,
         prevTrack,
         seek,

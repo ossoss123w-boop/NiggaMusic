@@ -21,6 +21,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Square,
   Users,
   Loader2,
 } from 'lucide-react';
@@ -262,6 +263,7 @@ export const MiniPlayer: React.FC = () => {
     isBuffering,
     currentTimeSec,
     togglePlayPause,
+    stopPlayback,
     nextTrack,
     prevTrack,
     seek,
@@ -309,23 +311,34 @@ export const MiniPlayer: React.FC = () => {
       className={`fixed z-40 left-3 right-3 bottom-[76px] md:bottom-4 md:left-auto md:right-6 md:w-[min(620px,calc(100vw-320px))] rounded-2xl px-3.5 py-2.5 shadow-xl cursor-pointer transition-transform duration-150 ${glassClass}`}
     >
       <div className="flex items-center gap-3">
-        {/* Artwork */}
-        <div className="w-10 h-10 rounded-lg overflow-hidden shrink-0 bg-neutral-800">
-          <ArtworkImage src={currentSong.artworkUrl} alt={currentSong.title} className="w-full h-full" />
+        {/* Artwork + Brand App Badge */}
+        <div className="relative w-11 h-11 shrink-0">
+          <div className="w-11 h-11 rounded-xl overflow-hidden bg-neutral-800 ring-1 ring-white/15">
+            <ArtworkImage src={currentSong.artworkUrl} alt={currentSong.title} className="w-full h-full" />
+          </div>
+          <img
+            src="/pwa-192x192.png"
+            alt="NGAF"
+            className="absolute -bottom-1 -right-1 w-4.5 h-4.5 rounded-md bg-[#09090B] p-[1px] ring-1 ring-[#FA2D48]/80 shadow-md pointer-events-none"
+          />
         </div>
 
-        {/* Title & Artist / Auto-DJ status */}
+        {/* Title, Artist & Exact Minute/Second Time */}
         <div className="flex-1 min-w-0">
           <p className="text-[14px] font-semibold text-neutral-900 dark:text-white truncate">
             {currentSong.title}
           </p>
-          <p className="text-[12px] text-neutral-500 dark:text-neutral-400 truncate">
-            {joinByBullet(
-              currentSong.artist,
-              activeDjPlan && activeDjPlan.tier === 'FULL_DJ' ? `Auto-DJ ${Math.round(currentSong.beatGrid.bpm)} BPM` : undefined,
-              `${formatTime(currentTimeSec)} / ${formatTime(currentSong.durationSec)}`,
-            )}
-          </p>
+          <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+            <p className="text-[12px] text-neutral-500 dark:text-neutral-400 truncate">
+              {joinByBullet(
+                currentSong.artist,
+                activeDjPlan && activeDjPlan.tier === 'FULL_DJ' ? `Auto-DJ ${Math.round(currentSong.beatGrid.bpm)} BPM` : undefined,
+              )}
+            </p>
+            <span className="shrink-0 text-[11px] font-semibold tabular-nums px-1.5 py-0.5 rounded-md bg-black/5 dark:bg-white/10 text-neutral-800 dark:text-neutral-100">
+              {formatTime(currentTimeSec)} / {formatTime(currentSong.durationSec)}
+            </span>
+          </div>
         </div>
 
         {/* Waveform Seek Bar (Desktop / when enabled) */}
@@ -394,10 +407,20 @@ export const MiniPlayer: React.FC = () => {
           <button
             type="button"
             onClick={() => nextTrack(false)}
-            aria-label="Next track"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-neutral-900 dark:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            aria-label="Siguiente canción"
+            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-neutral-900 dark:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
           >
             <SkipForward className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={stopPlayback}
+            aria-label="Detener reproducción"
+            title="Detener por completo"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-neutral-600 dark:text-neutral-300 hover:text-[#FA2D48] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+          >
+            <Square className="w-4 h-4 fill-current" />
           </button>
 
           {settings.miniPlayerMultiIcon && (

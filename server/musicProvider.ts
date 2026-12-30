@@ -2719,46 +2719,53 @@ async function trySoundCloud(
 
       const progressive = transcodings.find((tr) => tr.format?.protocol === 'progressive');
       const hlsMp4 = transcodings.find(
-        (tr) => tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('mp4'),
+        (tr) => tr.format?.protocol === 'hls' && tr.format?.mime_type?.toLowerCase().includes('mp4'),
       );
-      const hlsMpeg = transcodings.find(
-        (tr) => tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('mpeg'),
+      const hlsMpeg = transcodings.find((tr) => {
+        const mime = tr.format?.mime_type?.toLowerCase() || '';
+        return tr.format?.protocol === 'hls' && mime.includes('audio/mpeg') && !mime.includes('mpegurl');
+      });
+      const usableTranscodings = [progressive, hlsMp4, hlsMpeg].filter(
+        (tr): tr is NonNullable<typeof tr> => Boolean(tr?.url),
       );
-      const chosen = progressive || hlsMpeg || hlsMp4;
-      if (!chosen?.url) return null;
+      if (usableTranscodings.length === 0) return null;
 
-      return { track, chosen, score };
+      return { track, usableTranscodings, score };
     })
     .filter((x): x is NonNullable<typeof x> => Boolean(x))
     .sort((a, b) => b.score - a.score);
 
   for (const cand of scored.slice(0, 3)) {
-    try {
-      const authParam = cand.track.track_authorization
-        ? `&track_authorization=${encodeURIComponent(cand.track.track_authorization)}`
-        : '';
-      const streamMeta = (await fetch(`${cand.chosen.url}?client_id=${clientId}${authParam}`, {
-        signal: AbortSignal.timeout(5000),
-      }).then((r) => r.json())) as { url?: string };
-      if (!streamMeta?.url) continue;
+    const authParam = cand.track.track_authorization
+      ? `&track_authorization=${encodeURIComponent(cand.track.track_authorization)}`
+      : '';
+    for (const tr of cand.usableTranscodings) {
+      try {
+        const sep = tr.url!.includes('?') ? '&' : '?';
+        const streamMeta = (await fetch(`${tr.url}${sep}client_id=${clientId}${authParam}`, {
+          signal: AbortSignal.timeout(5000),
+        }).then((r) => r.json())) as { url?: string };
+        if (!streamMeta?.url) continue;
 
-      if (cand.chosen.format?.protocol === 'progressive') {
-        const ok = await downloadToCache(
-          key,
-          streamMeta.url,
-          'mp3',
-          'audio/mpeg',
-          'SoundCloud Full',
-          false,
-        );
-        if (ok) return ok;
-      } else {
-        const isMpeg = Boolean(cand.chosen.format?.mime_type?.includes('mpeg'));
-        const ok = await remuxHlsToCache(key, streamMeta.url, isMpeg, 'SoundCloud Full');
-        if (ok) return ok;
+        if (tr.format?.protocol === 'progressive') {
+          const ok = await downloadToCache(
+            key,
+            streamMeta.url,
+            'mp3',
+            'audio/mpeg',
+            'SoundCloud Full',
+            false,
+          );
+          if (ok) return ok;
+        } else {
+          const mime = tr.format?.mime_type?.toLowerCase() || '';
+          const isMpeg = mime.includes('audio/mpeg') && !mime.includes('mpegurl');
+          const ok = await remuxHlsToCache(key, streamMeta.url, isMpeg, 'SoundCloud Full');
+          if (ok) return ok;
+        }
+      } catch {
+        // try next transcoding/candidate
       }
-    } catch {
-      // try next candidate
     }
   }
 
@@ -3050,6 +3057,34 @@ export async function resolveTrackAudio(params: {
   if (existing && fs.existsSync(existing.filePath)) {
     existing.lastAccessAt = Date.now();
     return existing;
+  }
+
+  for (const [ext, mimeType] of [
+    ['m4a', 'audio/mp4'],
+    ['mp3', 'audio/mpeg'],
+  ] as const) {
+    const diskPath = path.join(CACHE_DIR, `${key}.${ext}`);
+    try {
+      if (fs.existsSync(diskPath)) {
+        const stat = fs.statSync(diskPath);
+        if (stat.size >= 8192) {
+          const recovered: CachedAudioMeta = {
+            key,
+            filePath: diskPath,
+            mimeType,
+            size: stat.size,
+            provider: 'Disk Cache',
+            isPreview: false,
+            createdAt: stat.mtimeMs || Date.now(),
+            lastAccessAt: Date.now(),
+          };
+          memoryCacheIndex.set(key, recovered);
+          return recovered;
+        }
+      }
+    } catch {
+      // ignore disk stat error
+    }
   }
 
   const failedAt = failedAudioCache.get(key);
