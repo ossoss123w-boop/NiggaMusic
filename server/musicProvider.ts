@@ -1947,6 +1947,31 @@ export function makeTrackCacheKey(videoId: string, title: string, artist: string
   return createHash('sha1').update(`${title}::${artist}`).digest('hex').slice(0, 16);
 }
 
+export async function resolveYouTubeVideoId(params: {
+  videoId: string;
+  title: string;
+  artist: string;
+}): Promise<string> {
+  if (isValidVideoId(params.videoId)) return params.videoId;
+  if (!params.title) return '';
+  const cleanArtist = splitArtists(params.artist)[0] || params.artist.trim();
+  const q = `${cleanArtist} ${params.title}`.trim();
+  try {
+    const res = await searchYtm(q, 'songs');
+    const match =
+      res.songs.find(
+        (s) =>
+          isValidVideoId(s.videoId) &&
+          !hasUnwantedModifier(s.title, params.title, s.artist, params.artist) &&
+          tokenContainment(s.title, params.title) >= 0.65 &&
+          hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist).matched,
+      ) || res.songs.find((s) => isValidVideoId(s.videoId));
+    return match && isValidVideoId(match.videoId) ? match.videoId : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function resolveTrackAudio(params: {
   videoId: string;
   title: string;
@@ -1966,22 +1991,9 @@ export async function resolveTrackAudio(params: {
 
   const work = (async (): Promise<CachedAudioMeta | null> => {
     try {
-      // 1. Direct YouTube (if valid 11-char ID and unblocked in deployment region)
-      if (isValidVideoId(params.videoId)) {
-        const ytDirect = await tryYoutubeDirect(params.videoId, key);
-        if (ytDirect) return ytDirect;
-      }
-
-      // 2. JioSaavn 320k exact match
-      const saavn = await tryJioSaavn(params.title, params.artist, params.durationSec, key);
-      if (saavn) return saavn;
-
-      // 3. SoundCloud full track match + faststart remux
-      const sc = await trySoundCloud(params.title, params.artist, params.durationSec, key);
-      if (sc) return sc;
-
-      // 4. Deezer / iTunes preview fallback so playback never fails silently
-      return await tryDeezerOrItunesFallback(params.title, params.artist, key);
+      const targetVid = await resolveYouTubeVideoId(params);
+      if (!isValidVideoId(targetVid)) return null;
+      return await tryYoutubeDirect(targetVid, key);
     } finally {
       inFlightResolves.delete(key);
     }

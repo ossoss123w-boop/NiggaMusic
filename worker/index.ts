@@ -1358,7 +1358,7 @@ async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'art
   if (Date.now() >= ytmSearchBlockedUntil) {
     directResult = await Promise.race([
       tryYtmDirect(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 950)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3800)),
     ]);
     if (!directResult) {
       // YTM is being tarpitted/slow in this edge region — bypass it for 3 minutes
@@ -2557,6 +2557,31 @@ function makeTrackCacheKey(videoId: string, title: string, artist: string): stri
   return `${title.toLowerCase().trim()}::${artist.toLowerCase().trim()}`;
 }
 
+async function resolveYouTubeVideoId(params: {
+  videoId: string;
+  title: string;
+  artist: string;
+}): Promise<string> {
+  if (isValidVideoId(params.videoId)) return params.videoId;
+  if (!params.title) return '';
+  const cleanArtist = splitArtists(params.artist)[0] || params.artist.trim();
+  const q = `${cleanArtist} ${params.title}`.trim();
+  try {
+    const res = await searchYtm(q, 'songs');
+    const match =
+      res.songs.find(
+        (s) =>
+          isValidVideoId(s.videoId) &&
+          !hasUnwantedModifier(s.title, params.title, s.artist, params.artist) &&
+          tokenContainment(s.title, params.title) >= 0.65 &&
+          hasValidArtistMatch(`${s.artist} ${s.title}`, params.artist).matched,
+      ) || res.songs.find((s) => isValidVideoId(s.videoId));
+    return match && isValidVideoId(match.videoId) ? match.videoId : '';
+  } catch {
+    return '';
+  }
+}
+
 async function resolveTrackStreamUrl(params: {
   videoId: string;
   title: string;
@@ -2578,29 +2603,10 @@ async function resolveTrackStreamUrl(params: {
 
   const work = (async (): Promise<ResolvedStreamTarget | null> => {
     try {
-      let resolved: ResolvedStreamTarget | null = null;
-      let targetVid = isValidVideoId(params.videoId) ? params.videoId : '';
-      if (!targetVid && params.title) {
-        const pipedMatch = await searchPipedCatalog(`${params.artist.split(',')[0] || ''} ${params.title}`.trim(), 'songs').catch(() => null);
-        const cand = pipedMatch?.songs.find((s) => tokenContainment(`${s.title} ${s.artist}`, params.title) >= 0.65);
-        if (cand && isValidVideoId(cand.videoId)) targetVid = cand.videoId;
-      }
-      if (targetVid) {
-        resolved = await tryYoutubeDirectUrl(targetVid);
-        if (!resolved) {
-          resolved = await tryPipedFallback(targetVid);
-        }
-      }
-      if (!resolved && params.title) {
-        resolved = await tryJioSaavn(params.title, params.artist, params.durationSec);
-      }
-      if (!resolved && params.title) {
-        resolved = await trySoundCloud(params.title, params.artist, params.durationSec);
-      }
-      if (!resolved && params.title) {
-        resolved = await tryDeezerOrItunesFallback(params.title, params.artist);
-      }
+      const targetVid = await resolveYouTubeVideoId(params);
+      if (!isValidVideoId(targetVid)) return null;
 
+      const resolved = await tryYoutubeDirectUrl(targetVid);
       if (resolved) {
         streamCache.set(key, resolved);
       }
@@ -3577,7 +3583,7 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
   const pathname = url.pathname;
 
   if (pathname === '/api/health') {
-    return jsonResponse(request, { ok: true, provider: 'cf-worker+ytm+multi', timestamp: Date.now() });
+    return jsonResponse(request, { ok: true, provider: 'cf-worker+ytm', timestamp: Date.now() });
   }
 
   if (pathname === '/api/ytm/home' && request.method === 'GET') {
@@ -3762,11 +3768,24 @@ async function handleApiRequest(request: Request, url: URL): Promise<Response> {
         const title = String(t?.title || '').trim().slice(0, 140);
         const artist = String(t?.artist || '').trim().slice(0, 140);
         const durationSec = Number(t?.durationSec || 0);
-        if (!title) return null;
-        const target = await resolveTrackStreamUrl({ videoId, title, artist, durationSec }).catch(() => null);
+        if (!title && !videoId) return null;
+        const [resolvedVideoId, target] = await Promise.all([
+          resolveYouTubeVideoId({ videoId, title, artist }).catch(() => ''),
+          resolveTrackStreamUrl({ videoId, title, artist, durationSec }).catch(() => null),
+        ]);
         return target
-          ? { videoId, ready: true, provider: target.provider, isPreview: target.isPreview }
-          : { videoId, ready: false };
+          ? {
+              videoId,
+              resolvedVideoId: resolvedVideoId || videoId,
+              ready: true,
+              provider: target.provider,
+              isPreview: target.isPreview,
+            }
+          : {
+              videoId,
+              resolvedVideoId: resolvedVideoId || undefined,
+              ready: false,
+            };
       }),
     );
     return jsonResponse(request, { prepared: results.filter(Boolean) });

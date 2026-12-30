@@ -194,6 +194,7 @@ export class ConvxAudioEngine {
   private preloadedUrl: string | null = null;
   private preloadedBlobs = new Map<string, string>();
   private streamModeCache = new Map<string, StreamMode>();
+  private resolvedVideoIdCache = new Map<string, string>();
   private prefetchController: AbortController | null = null;
   private activeBlobInUse: string | null = null;
   private crossfadeInProgress = false;
@@ -659,11 +660,17 @@ export class ConvxAudioEngine {
     }
   }
 
-  private cacheStreamMode(streamUrl: string, mode: StreamMode): void {
+  private cacheStreamMode(streamUrl: string, mode: StreamMode, resolvedVideoId?: string): void {
     this.streamModeCache.set(streamUrl, mode);
+    if (resolvedVideoId && isValidYouTubeVideoId(resolvedVideoId)) {
+      this.resolvedVideoIdCache.set(streamUrl, resolvedVideoId);
+    }
     if (this.streamModeCache.size > 200) {
       const first = this.streamModeCache.keys().next().value;
-      if (first) this.streamModeCache.delete(first);
+      if (first) {
+        this.streamModeCache.delete(first);
+        this.resolvedVideoIdCache.delete(first);
+      }
     }
   }
 
@@ -671,12 +678,16 @@ export class ConvxAudioEngine {
     song: Song,
     streamUrl: string,
     externalSignal?: AbortSignal,
-  ): Promise<StreamMode> {
-    if (song.localObjectUrl || song.streamUrl) return 'full';
-    if (this.preloadedBlobs.has(streamUrl)) return 'full';
+  ): Promise<{ mode: StreamMode; resolvedVideoId?: string }> {
+    if (song.localObjectUrl || song.streamUrl) return { mode: 'full' };
+    if (this.preloadedBlobs.has(streamUrl)) return { mode: 'full', resolvedVideoId: song.videoId };
     const cached = this.streamModeCache.get(streamUrl);
-    if (cached) return cached;
-    if (!isValidYouTubeVideoId(song.videoId)) return 'full';
+    if (cached) {
+      return {
+        mode: cached,
+        resolvedVideoId: this.resolvedVideoIdCache.get(streamUrl) || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined),
+      };
+    }
 
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 6500);
@@ -701,19 +712,26 @@ export class ConvxAudioEngine {
       });
 
       if (!res.ok) {
-        this.cacheStreamMode(streamUrl, 'preview-or-none');
-        return 'preview-or-none';
+        const fbVid = isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined;
+        this.cacheStreamMode(streamUrl, 'preview-or-none', fbVid);
+        return { mode: 'preview-or-none', resolvedVideoId: fbVid };
       }
       const data = (await res.json()) as {
-        prepared?: Array<{ videoId?: string; ready?: boolean; isPreview?: boolean }>;
+        prepared?: Array<{ videoId?: string; resolvedVideoId?: string; ready?: boolean; isPreview?: boolean }>;
       };
       const entry =
         data.prepared?.find((p) => p?.videoId === song.videoId) ?? data.prepared?.[0];
+      const resolvedVid = isValidYouTubeVideoId(entry?.resolvedVideoId)
+        ? entry.resolvedVideoId
+        : isValidYouTubeVideoId(song.videoId)
+          ? song.videoId
+          : undefined;
       const mode: StreamMode = entry?.ready && !entry.isPreview ? 'full' : 'preview-or-none';
-      this.cacheStreamMode(streamUrl, mode);
-      return mode;
+      this.cacheStreamMode(streamUrl, mode, resolvedVid);
+      return { mode, resolvedVideoId: resolvedVid };
     } catch {
-      return 'preview-or-none';
+      const fbVid = isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined;
+      return { mode: 'preview-or-none', resolvedVideoId: fbVid };
     } finally {
       window.clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onAbort);
@@ -772,11 +790,11 @@ export class ConvxAudioEngine {
 
   private async prefetchStreamToBlob(song: Song, streamUrl: string, signal: AbortSignal): Promise<void> {
     try {
-      const mode = await this.probeStreamMode(song, streamUrl, signal);
+      const { mode, resolvedVideoId } = await this.probeStreamMode(song, streamUrl, signal);
       if (signal.aborted) return;
 
       if (mode !== 'full') {
-        if (isValidYouTubeVideoId(song.videoId)) {
+        if (isValidYouTubeVideoId(resolvedVideoId || song.videoId)) {
           loadYouTubeIframeApi().catch(() => {});
         }
         return;
@@ -914,8 +932,14 @@ export class ConvxAudioEngine {
     });
   }
 
-  private async playWithYouTubePlayer(song: Song, startAtSec: number, gen: number): Promise<void> {
-    if (!isValidYouTubeVideoId(song.videoId)) return;
+  private async playWithYouTubePlayer(song: Song, startAtSec: number, gen: number, overrideVideoId?: string): Promise<void> {
+    const targetVideoId = overrideVideoId || song.videoId;
+    if (!isValidYouTubeVideoId(targetVideoId)) {
+      this.setBuffering(false);
+      this.onError?.(`No se encontró "${song.title}" en YouTube Music. Saltando…`);
+      this.handleYtFinished();
+      return;
+    }
     if (gen !== this.loadGen || !this.isPlaying) return;
 
     this.pauseAllDecks();
@@ -932,7 +956,7 @@ export class ConvxAudioEngine {
         this.ytPlayer.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
         this.ytPlayer.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
         this.ytPlayer.loadVideoById({
-          videoId: song.videoId,
+          videoId: targetVideoId,
           startSeconds: Math.max(0, startAtSec),
         });
         this.ytPlayer.playVideo();
@@ -940,7 +964,7 @@ export class ConvxAudioEngine {
       }
 
       this.ytPendingPlay = {
-        videoId: song.videoId,
+        videoId: targetVideoId,
         startSec: Math.max(0, startAtSec),
         gen,
       };
@@ -970,7 +994,7 @@ export class ConvxAudioEngine {
       this.ytPlayer = new YT.Player(mountEl, {
         width: '1',
         height: '1',
-        videoId: song.videoId,
+        videoId: targetVideoId,
         playerVars: {
           autoplay: 1,
           controls: 0,
@@ -999,7 +1023,7 @@ export class ConvxAudioEngine {
             this.ytPendingPlay = null;
             if (pending && pending.gen === this.loadGen && this.isPlaying && this.activePipeline === 'yt') {
               try {
-                if (pending.videoId !== song.videoId || pending.startSec > 0) {
+                if (pending.videoId !== targetVideoId || pending.startSec > 0) {
                   this.ytPlayer?.loadVideoById({
                     videoId: pending.videoId,
                     startSeconds: pending.startSec,
@@ -1050,10 +1074,10 @@ export class ConvxAudioEngine {
             if (this.activePipeline !== 'yt' || !this.isPlaying || !this.currentSong) return;
             this.setBuffering(false);
             const fallbackUrl = buildSongStreamUrl(this.currentSong);
-            if (fallbackUrl) {
+            if (fallbackUrl && this.streamModeCache.get(fallbackUrl) === 'full') {
               void this.playViaAudioElement(this.currentSong, fallbackUrl, this.positionSec, 0, this.loadGen);
             } else {
-              this.onError?.(`Could not stream "${this.currentSong.title}". Skipping to next track…`);
+              this.onError?.(`No se pudo reproducir "${this.currentSong.title}" desde YouTube Music. Saltando…`);
               this.handleYtFinished();
             }
           },
@@ -1062,11 +1086,11 @@ export class ConvxAudioEngine {
     } catch {
       if (gen !== this.loadGen || !this.isPlaying) return;
       const fallbackUrl = buildSongStreamUrl(song);
-      if (fallbackUrl) {
+      if (fallbackUrl && this.streamModeCache.get(fallbackUrl) === 'full') {
         await this.playViaAudioElement(song, fallbackUrl, startAtSec, 0, gen);
       } else {
         this.setBuffering(false);
-        this.onError?.(`Could not stream "${song.title}". Skipping to next track…`);
+        this.onError?.(`No se pudo cargar YouTube Music para "${song.title}". Saltando…`);
         this.handleYtFinished();
       }
     }
@@ -1094,28 +1118,29 @@ export class ConvxAudioEngine {
     this.updateMediaSessionMetadata(song, true);
 
     if (streamUrl) {
-      // Local files, offline blobs, custom stream URLs, and non-YouTube tracks always play on <audio>
-      if (song.localObjectUrl || song.streamUrl || !isValidYouTubeVideoId(song.videoId)) {
+      // Local files, offline blobs, and custom explicit stream URLs always play on <audio>
+      if (song.localObjectUrl || song.streamUrl) {
         await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
       } else {
         const cachedMode = this.preloadedBlobs.has(streamUrl)
           ? 'full'
           : this.streamModeCache.get(streamUrl);
+        const cachedVid = this.resolvedVideoIdCache.get(streamUrl);
 
         if (cachedMode === 'full') {
           await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
         } else if (cachedMode === 'preview-or-none') {
-          await this.playWithYouTubePlayer(song, startAtSec, gen);
+          await this.playWithYouTubePlayer(song, startAtSec, gen, cachedVid);
         } else {
           this.pauseAllDecks();
           this.stopYouTubePlayer();
           this.setBuffering(true);
-          const mode = await this.probeStreamMode(song, streamUrl);
+          const { mode, resolvedVideoId } = await this.probeStreamMode(song, streamUrl);
           if (gen !== this.loadGen || !this.isPlaying) return;
           if (mode === 'full') {
             await this.playViaAudioElement(song, streamUrl, startAtSec, crossfadeSec, gen);
           } else {
-            await this.playWithYouTubePlayer(song, startAtSec, gen);
+            await this.playWithYouTubePlayer(song, startAtSec, gen, resolvedVideoId);
           }
         }
       }

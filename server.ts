@@ -12,6 +12,7 @@ import {
   getYtmSuggestions,
   getYtmUpNext,
   resolveTrackAudio,
+  resolveYouTubeVideoId,
   searchYtm,
 } from './server/musicProvider.ts';
 import { resolveMusicVideo } from './server/videoResolver.ts';
@@ -54,7 +55,7 @@ async function startServer() {
 
   // Health check
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, provider: 'ytm+multi', timestamp: Date.now() });
+    res.json({ ok: true, provider: 'ytm', timestamp: Date.now() });
   });
 
   // YouTube Music Home Feed
@@ -267,7 +268,7 @@ async function startServer() {
     }
   });
 
-  // Pre-warm upcoming tracks in server cache so background track transitions have zero latency
+  // Pre-warm upcoming tracks in server cache and resolve YouTube Music videoId
   app.post('/api/music/prepare', async (req, res) => {
     const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 3) : [];
     const results = await Promise.all(
@@ -276,11 +277,24 @@ async function startServer() {
         const title = String(t?.title || '').trim().slice(0, 140);
         const artist = String(t?.artist || '').trim().slice(0, 140);
         const durationSec = Number(t?.durationSec || 0);
-        if (!title) return null;
-        const cached = await resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null);
+        if (!title && !videoId) return null;
+        const [resolvedVideoId, cached] = await Promise.all([
+          resolveYouTubeVideoId({ videoId, title, artist }).catch(() => ''),
+          resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null),
+        ]);
         return cached
-          ? { videoId, ready: true, provider: cached.provider, isPreview: cached.isPreview }
-          : { videoId, ready: false };
+          ? {
+              videoId,
+              resolvedVideoId: resolvedVideoId || videoId,
+              ready: true,
+              provider: cached.provider,
+              isPreview: cached.isPreview,
+            }
+          : {
+              videoId,
+              resolvedVideoId: resolvedVideoId || undefined,
+              ready: false,
+            };
       }),
     );
     res.json({ prepared: results.filter(Boolean) });
