@@ -1,0 +1,5 @@
+{
+  "name": "Convx Music",
+  "description": "An open-source music player with a calm, liquid glass interface, synchronized lyrics, parametric equalizer, and local library management.",
+  "requestFramePermissions": []
+}
