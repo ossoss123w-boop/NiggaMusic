@@ -1,5 +1,6 @@
 {
   "name": "Convx Music",
-  "description": "An open-source music player with a calm, liquid glass interface, synchronized lyrics, parametric equalizer, and local library management.",
-  "requestFramePermissions": []
+  "description": "An open-source music player with a calm, Liquid Glass-inspired interface, 10-band parametric equalizer, Auto-DJ tempo mixing, spatial audio, synchronized lyrics, and local audio playback.",
+  "requestFramePermissions": ["microphone"],
+  "capabilities": []
 }

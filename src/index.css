@@ -1,94 +1,235 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
-@layer base {
-  :root {
-    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
-    --convx-bg: #171717;
-    --convx-bg-elevated: #1c1c1e;
-    --convx-bg-grouped: #121214;
-    --convx-card: rgba(255, 255, 255, 0.06);
-    --convx-card-hover: rgba(255, 255, 255, 0.11);
-    --convx-accent: #ff453a;
-    --convx-text: rgba(255, 255, 255, 0.94);
-    --convx-text-secondary: rgba(235, 235, 245, 0.62);
-    --convx-text-tertiary: rgba(235, 235, 245, 0.38);
-    --convx-border: rgba(255, 255, 255, 0.12);
-    --convx-glass-bg: rgba(255, 255, 255, 0.13);
-    --convx-glass-puck: rgba(46, 46, 46, 0.82);
-    --convx-glass-pluck: rgba(255, 255, 255, 0.32);
-  }
-
-  html.light {
-    --convx-bg: #f5f5f7;
-    --convx-bg-elevated: #ffffff;
-    --convx-bg-grouped: #f2f2f7;
-    --convx-card: rgba(0, 0, 0, 0.04);
-    --convx-card-hover: rgba(0, 0, 0, 0.08);
-    --convx-accent: #ff3b30;
-    --convx-text: #000000;
-    --convx-text-secondary: rgba(60, 60, 67, 0.68);
-    --convx-text-tertiary: rgba(60, 60, 67, 0.42);
-    --convx-border: rgba(0, 0, 0, 0.08);
-    --convx-glass-bg: rgba(245, 245, 247, 0.68);
-    --convx-glass-puck: rgba(209, 209, 209, 0.67);
-    --convx-glass-pluck: rgba(255, 255, 255, 0.55);
-  }
-
-  html.pure-black {
-    --convx-bg: #000000;
-    --convx-bg-elevated: #0a0a0c;
-    --convx-bg-grouped: #000000;
-  }
-
-  body {
-    font-family: var(--font-sans);
-    background-color: var(--convx-bg);
-    color: var(--convx-text);
-    overflow-x: hidden;
-  }
+@font-face {
+  font-family: "Chillax";
+  src: url("/fonts/chillax_semibold.otf") format("opentype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
 }
 
-/* Liquid Glass Surface — modelled directly on GlassTintTokens.kt */
-.convx-glass {
-  background: var(--convx-glass-bg);
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
+@font-face {
+  font-family: "Chillax";
+  src: url("/fonts/chillax_bold.otf") format("opentype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SF Pro Text";
+  src: url("/fonts/sf_pro_text_regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SF Pro Text";
+  src: url("/fonts/sf_pro_text_medium.otf") format("opentype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SF Pro Text";
+  src: url("/fonts/sf_pro_text_semibold.otf") format("opentype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SF Pro Text";
+  src: url("/fonts/sf_pro_text_bold.otf") format("opentype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/plus_jakarta_sans.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Outfit";
+  src: url("/fonts/outfit.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Google Sans Flex";
+  src: url("/fonts/google_sans_flex.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Sans Flex";
+  src: url("/fonts/sans_flex.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  src: url("/fonts/DMSans-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  src: url("/fonts/DMSans-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  src: url("/fonts/DMSans-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  src: url("/fonts/DMSans-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Figtree";
+  src: url("/fonts/Figtree-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Figtree";
+  src: url("/fonts/Figtree-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Figtree";
+  src: url("/fonts/Figtree-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Figtree";
+  src: url("/fonts/Figtree-ExtraBold.ttf") format("truetype");
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --convx-accent: #fa2d48;
+  --convx-font-app: "SF Pro Text", -apple-system, BlinkMacSystemFont, sans-serif;
+  --convx-font-display: "Chillax", "Plus Jakarta Sans", sans-serif;
+  --convx-bg: #ffffff;
+  --convx-bg-elevated: #f2f2f7;
+  --convx-card: #ffffff;
+  --convx-card-secondary: #e5e5ea;
+  --convx-text: #000000;
+  --convx-text-secondary: rgba(60, 60, 67, 0.72);
+  --convx-text-tertiary: rgba(60, 60, 67, 0.45);
+  --convx-border: rgba(0, 0, 0, 0.08);
+  --convx-glass-surface: rgba(245, 245, 247, 0.76);
+  --convx-glass-border: rgba(0, 0, 0, 0.08);
+  --convx-glass-blur: 24px;
+  --convx-glass-sat: 1.6;
+}
+
+.dark {
+  --convx-bg: #121212;
+  --convx-bg-elevated: #1a1a1a;
+  --convx-card-opacity: 0.92;
+  --convx-btn-alpha: 0.14;
+  --convx-card: rgba(28, 28, 30, var(--convx-card-opacity));
+  --convx-card-secondary: rgba(44, 44, 46, var(--convx-card-opacity));
+  --convx-text: #ffffff;
+  --convx-text-secondary: rgba(235, 235, 245, 0.72);
+  --convx-text-tertiary: rgba(235, 235, 245, 0.45);
+  --convx-border: rgba(255, 255, 255, 0.12);
+  --convx-glass-surface: rgba(23, 23, 25, var(--convx-glass-alpha, 0.72));
+  --convx-glass-border: rgba(255, 255, 255, 0.14);
+  --convx-btn-glass: rgba(255, 255, 255, var(--convx-btn-alpha));
+}
+
+.dark.has-wallpaper {
+  --convx-bg: transparent;
+}
+
+.dark.pure-black {
+  --convx-bg: #000000;
+  --convx-bg-elevated: #0b0b0c;
+  --convx-card: rgba(17, 17, 19, var(--convx-card-opacity));
+  --convx-card-secondary: rgba(28, 28, 30, var(--convx-card-opacity));
+}
+
+.dark.pure-black.has-wallpaper {
+  --convx-bg: transparent;
+}
+
+html,
+body {
+  font-family: var(--convx-font-app);
+  background-color: var(--convx-bg);
+  color: var(--convx-text);
+  overflow-x: clip;
+}
+
+.font-display-convx {
+  font-family: var(--convx-font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.liquid-glass {
+  background-color: var(--convx-glass-surface);
+  backdrop-filter: blur(var(--convx-glass-blur)) saturate(var(--convx-glass-sat));
+  -webkit-backdrop-filter: blur(var(--convx-glass-blur)) saturate(var(--convx-glass-sat));
+  border: 1px solid var(--convx-glass-border);
+}
+
+.liquid-glass-solid {
+  background-color: var(--convx-card);
   border: 1px solid var(--convx-border);
-  box-shadow:
-    inset 0 1px 0 0 var(--convx-glass-pluck),
-    0 12px 32px rgba(0, 0, 0, 0.35);
 }
 
-html.light .convx-glass {
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.75),
-    0 8px 24px rgba(0, 0, 0, 0.12);
+.glass-btn {
+  background-color: var(--convx-btn-glass, rgba(255, 255, 255, 0.12));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
-.convx-glass-subtle {
-  background: rgba(255, 255, 255, 0.07);
-  backdrop-filter: blur(14px) saturate(160%);
-  -webkit-backdrop-filter: blur(14px) saturate(160%);
-  border: 1px solid var(--convx-border);
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.16);
-}
-
-html.light .convx-glass-subtle {
-  background: rgba(255, 255, 255, 0.72);
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.9),
-    0 2px 10px rgba(0, 0, 0, 0.05);
-}
-
-.convx-squircle {
-  border-radius: 16px;
-}
-
-.convx-squircle-lg {
-  border-radius: 22px;
-}
-
-/* Custom sleek scrollbar */
+/* Custom scrollbar for calm browsing */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -97,18 +238,28 @@ html.light .convx-glass-subtle {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(142, 142, 147, 0.3);
+  background: rgba(128, 128, 128, 0.25);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(142, 142, 147, 0.5);
+  background: rgba(128, 128, 128, 0.45);
 }
 
-/* Hide horizontal scrollbar on rails while preserving scroll */
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
+
+.animate-vinyl-spin {
+  animation: vinyl-spin 18s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-vinyl-spin {
+    animation: none;
+  }
 }

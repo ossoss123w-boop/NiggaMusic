@@ -1,95 +1,249 @@
-import React from 'react';
-import { Play, Radio as RadioIcon } from 'lucide-react';
-import { Artwork } from '../components/Artwork';
-import { SongRow } from '../components/SongRow';
-import { usePlayer } from '../context/PlayerContext';
+import React, { useState } from 'react';
+import { Disc3, Loader2, Play, Radio, Sparkles } from 'lucide-react';
+import { useMusic } from '../state/MusicContext';
+import { RADIO_STATIONS } from '../data/catalog';
+import { ArtworkImage } from '../components/ArtworkImage';
+import { planDjMix } from '../utils/djPlanner';
+import { joinByBullet } from '../utils/format';
+import { searchYtmCatalog, ytmTrackToSong } from '../services/ytmClient';
 import { Song } from '../types/music';
 
-interface RadioScreenProps {
-  onAddToPlaylist: (song: Song) => void;
-}
+export const RadioScreen: React.FC = () => {
+  const { songs, playSong, createPlaylist, registerSongs, showToast } = useMusic();
 
-export const RadioScreen: React.FC<RadioScreenProps> = ({ onAddToPlaylist }) => {
-  const { allSongs, onlineQuickPicks, currentSong, isPlaying, startRadioFromTrack, settings } =
-    usePlayer();
+  const [vibe, setVibe] = useState('');
+  const [concertMode, setConcertMode] = useState(true);
+  const [targetCount, setTargetCount] = useState(6);
+  const [building, setBuilding] = useState(false);
+  const [generatedSet, setGeneratedSet] = useState<Song[]>([]);
 
-  const stationSeeds =
-    !settings.localOnlyMode && onlineQuickPicks.length > 0
-      ? onlineQuickPicks.slice(0, 8)
-      : allSongs.slice(0, 8);
+  const handleGenerateSet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = vibe.trim();
+    const qLower = q.toLowerCase();
+
+    let pool: Song[] = [];
+    if (q) {
+      setBuilding(true);
+      try {
+        const res = await searchYtmCatalog(q, 'songs');
+        if (res.songs.length > 0) {
+          pool = res.songs.map(ytmTrackToSong);
+          registerSongs(pool);
+        }
+      } catch {
+        // fallback to local pool
+      } finally {
+        setBuilding(false);
+      }
+    }
+
+    if (pool.length === 0) {
+      pool = qLower
+        ? songs.filter(
+            (s) =>
+              s.genre.toLowerCase().includes(qLower) ||
+              s.title.toLowerCase().includes(qLower) ||
+              s.artist.toLowerCase().includes(qLower) ||
+              s.moods.some((m) => m.toLowerCase().includes(qLower)),
+          )
+        : [...songs];
+    }
+
+    if (pool.length === 0) pool = [...songs];
+
+    if (concertMode) {
+      const sorted = [...pool].sort((a, b) => a.beatGrid.bpm - b.beatGrid.bpm);
+      const mid = sorted.slice(0, Math.max(2, targetCount - 1));
+      const closer = sorted[Math.max(0, Math.floor(sorted.length / 3))];
+      setGeneratedSet([...mid, closer].slice(0, targetCount));
+    } else {
+      const ordered = [pool[0]];
+      const remaining = pool.slice(1);
+      while (remaining.length > 0 && ordered.length < targetCount) {
+        const last = ordered[ordered.length - 1];
+        let bestIdx = 0;
+        let bestScore = Infinity;
+        remaining.forEach((cand, idx) => {
+          const diff = Math.abs(cand.beatGrid.bpm - last.beatGrid.bpm);
+          if (diff < bestScore) {
+            bestScore = diff;
+            bestIdx = idx;
+          }
+        });
+        ordered.push(remaining.splice(bestIdx, 1)[0]);
+      }
+      setGeneratedSet(ordered);
+    }
+    showToast('DJ Set built from YouTube Music & beat-grid analysis');
+  };
 
   return (
-    <div className="px-4 md:px-7 py-5 max-w-6xl mx-auto space-y-8 pb-36">
-      {/* Radio Station Cards Grid — powered by InnerTube Up Next / Automix */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[20px] font-bold tracking-tight">Artist & Mood Stations</h2>
-          <span className="text-[12px] text-[var(--convx-text-secondary)]">
-            Cola automática · Up Next Radio
-          </span>
+    <div className="space-y-8">
+      <div>
+        <h1 className="text-3xl sm:text-[34px] font-extrabold tracking-tight">Radio &amp; DJ Mix</h1>
+        <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
+          Continuous stations and YouTube Music Auto-DJ set builder
+        </p>
+      </div>
+
+      {/* DJ Set Builder */}
+      <section className="rounded-3xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-5 sm:p-6 space-y-5">
+        <div className="flex items-center gap-2.5">
+          <Disc3 className="w-5 h-5 text-[var(--convx-accent)]" />
+          <div>
+            <h2 className="text-lg font-bold tracking-tight">DJ Set Builder</h2>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              Pulls real tracks from YouTube Music and sequences by BPM for smooth Auto-DJ transitions
+            </p>
+          </div>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
-          {stationSeeds.map((song) => {
-            const active = currentSong?.id === song.id && isPlaying;
-            return (
-              <div
-                key={song.id}
-                onClick={() => void startRadioFromTrack(song)}
-                className="relative aspect-square rounded-[18px] overflow-hidden cursor-pointer group shadow-lg border border-white/10"
-              >
-                <Artwork
-                  palette={song.palette}
-                  seed={song.artworkSvgSeed}
-                  thumbnailUrl={song.thumbnailUrl}
-                  title={song.title}
-                  className="w-full h-full group-hover:scale-105 transition-transform duration-500"
-                  rounded="lg"
-                />
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    background:
-                      'linear-gradient(180deg, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.32) 48%, rgba(0,0,0,0.84) 100%)',
-                  }}
-                />
-                <div className="absolute top-3 left-3 w-8 h-8 rounded-full bg-white/18 backdrop-blur-md flex items-center justify-center">
-                  <RadioIcon className="w-4 h-4 text-white" />
-                </div>
+
+        <form onSubmit={handleGenerateSet} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+          <div className="sm:col-span-5">
+            <label className="block text-xs font-medium text-neutral-500 mb-1.5">Vibe, artist, or genre</label>
+            <input
+              type="text"
+              value={vibe}
+              onChange={(e) => setVibe(e.target.value)}
+              placeholder="e.g. Reggaeton, Daft Punk, Synthwave, Techno…"
+              className="w-full h-10 px-3.5 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--convx-accent)]"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <label className="block text-xs font-medium text-neutral-500 mb-1.5">
+              Tracks ({targetCount})
+            </label>
+            <input
+              type="range"
+              min={3}
+              max={12}
+              value={targetCount}
+              onChange={(e) => setTargetCount(parseInt(e.target.value, 10))}
+              className="w-full accent-[var(--convx-accent)] h-10"
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex items-center h-10">
+            <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={concertMode}
+                onChange={(e) => setConcertMode(e.target.checked)}
+                className="accent-[var(--convx-accent)] w-4 h-4"
+              />
+              Concert arc
+            </label>
+          </div>
+
+          <div className="sm:col-span-2">
+            <button
+              type="submit"
+              disabled={building}
+              className="w-full h-10 px-4 rounded-xl bg-[var(--convx-accent)] text-white text-sm font-semibold flex items-center justify-center gap-1.5 hover:brightness-110 transition disabled:opacity-60"
+            >
+              {building ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+              Build Set
+            </button>
+          </div>
+        </form>
+
+        {generatedSet.length > 0 && (
+          <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.08] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-semibold tabular-nums">
+                Generated Set · {generatedSet.length} songs
+              </p>
+              <div className="flex gap-2">
                 <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void startRadioFromTrack(song);
-                  }}
-                  className="absolute top-2.5 right-2.5 w-9 h-9 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer"
-                  title="Play Station"
+                  type="button"
+                  onClick={() => playSong(generatedSet[0], generatedSet)}
+                  className="h-9 px-4 rounded-xl bg-[var(--convx-accent)] text-white text-xs font-semibold flex items-center gap-1.5"
                 >
-                  <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  Play Now
                 </button>
-                <div className="absolute bottom-3 left-3 right-3 text-white">
-                  <div className="text-[14.5px] font-bold leading-tight line-clamp-2">
-                    {song.artist} Radio
-                  </div>
-                  <div className="text-[12px] text-white/75 truncate mt-0.5">
-                    {active ? 'Now Streaming' : `Based on ${song.title}`}
-                  </div>
-                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    createPlaylist(
+                      vibe.trim() ? `${vibe.trim()} DJ Set` : 'Auto-DJ Set',
+                      'Built with Convx DJ Planner',
+                      generatedSet.map((s) => s.id),
+                    )
+                  }
+                  className="h-9 px-4 rounded-xl bg-black/[0.06] dark:bg-white/[0.09] text-xs font-medium"
+                >
+                  Save as Playlist
+                </button>
               </div>
-            );
-          })}
-        </div>
+            </div>
+
+            <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+              {generatedSet.map((song, idx) => {
+                const next = generatedSet[idx + 1];
+                const transition = next ? planDjMix(song.beatGrid, next.beatGrid) : null;
+                return (
+                  <div key={`${song.id}-${idx}`} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-5 text-xs tabular-nums text-neutral-400">{idx + 1}</span>
+                      <ArtworkImage src={song.artworkUrl} alt={song.title} className="w-10 h-10 rounded-lg shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium truncate">{song.title}</p>
+                        <p className="text-xs text-neutral-500 truncate">
+                          {joinByBullet(song.artist, `${Math.round(song.beatGrid.bpm)} BPM`)}
+                        </p>
+                      </div>
+                    </div>
+                    {transition && (
+                      <span className="hidden md:inline text-xs text-neutral-400 shrink-0">
+                        → {transition.tier === 'FULL_DJ' ? 'Beat-Locked Mix' : transition.tier === 'SMART_CROSSFADE' ? 'Tempo Nudge' : 'Crossfade'}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Tracks for Quick Radio */}
-      <section className="space-y-3">
-        <h2 className="text-[20px] font-bold tracking-tight">Start Station From Track</h2>
-        <div className="convx-glass-subtle rounded-[20px] p-2 space-y-0.5">
-          {allSongs.slice(0, 16).map((song) => (
-            <SongRow
-              key={song.id}
-              song={song}
-              onAddToPlaylist={onAddToPlaylist}
-            />
-          ))}
+      {/* Stations */}
+      <section>
+        <div className="flex items-center gap-2 mb-4">
+          <Radio className="w-5 h-5 text-[var(--convx-accent)]" />
+          <h2 className="text-xl font-bold tracking-tight">Curated Stations</h2>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {RADIO_STATIONS.map((station) => {
+            const stationSongs = station.seedSongIds
+              .map((id) => songs.find((s) => s.id === id))
+              .filter((s): s is NonNullable<typeof s> => Boolean(s));
+            return (
+              <button
+                key={station.id}
+                type="button"
+                onClick={() => stationSongs[0] && playSong(stationSongs[0], stationSongs)}
+                className="group rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-4 text-left hover:border-black/15 dark:hover:border-white/20 transition"
+              >
+                <div className="relative aspect-square rounded-xl overflow-hidden mb-3">
+                  <ArtworkImage
+                    src={station.artworkUrl}
+                    alt={station.title}
+                    className="w-full h-full transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute right-2.5 bottom-2.5 w-10 h-10 rounded-full bg-black/70 text-white flex items-center justify-center">
+                    <Play className="w-4 h-4 fill-current ml-0.5" />
+                  </div>
+                </div>
+                <p className="text-[15px] font-semibold truncate">{station.title}</p>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 line-clamp-2">
+                  {station.subtitle}
+                </p>
+              </button>
+            );
+          })}
         </div>
       </section>
     </div>

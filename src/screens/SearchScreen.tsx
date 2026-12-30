@@ -1,278 +1,430 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, Loader2, Search as SearchIcon, Trash2, X } from 'lucide-react';
-import { Artwork } from '../components/Artwork';
+import { Clock, Globe, Loader2, Search, X } from 'lucide-react';
+import { useMusic } from '../state/MusicContext';
+import { ArtworkImage } from '../components/ArtworkImage';
 import { SongRow } from '../components/SongRow';
-import { usePlayer } from '../context/PlayerContext';
-import { MOODS_AND_GENRES } from '../data/catalog';
-import { Album, Artist, Song } from '../types/music';
+import { joinByBullet } from '../utils/format';
+import {
+  fetchYtmSuggestions,
+  searchYtmCatalog,
+  YtmCardItem,
+  ytmCardToSong,
+  ytmTrackToSong,
+} from '../services/ytmClient';
+import { Song } from '../types/music';
 
-interface SearchScreenProps {
-  onOpenAlbum: (album: Album) => void;
-  onOpenArtist: (artist: Artist) => void;
-  onAddToPlaylist: (song: Song) => void;
-}
+type SearchScope = 'all' | 'songs' | 'albums' | 'artists' | 'playlists';
 
-export const SearchScreen: React.FC<SearchScreenProps> = ({
-  onOpenAlbum,
-  onOpenArtist,
-  onAddToPlaylist,
-}) => {
+export const SearchScreen: React.FC = () => {
   const {
-    allSongs,
+    songs,
     albums,
     artists,
+    playlists,
     searchHistory,
-    addSearchHistory,
+    addSearchQuery,
     clearSearchHistory,
-    searchOnline,
+    setDetailRoute,
+    pendingSearchQuery,
+    setPendingSearchQuery,
+    registerSongs,
+    playSong,
     settings,
-  } = usePlayer();
+  } = useMusic();
+
   const [query, setQuery] = useState('');
-  const [onlineResults, setOnlineResults] = useState<Song[]>([]);
-  const [onlineSource, setOnlineSource] = useState<string>('');
-  const [searching, setSearching] = useState(false);
+  const [scope, setScope] = useState<SearchScope>('all');
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const [remoteSongs, setRemoteSongs] = useState<Song[]>([]);
+  const [remoteAlbums, setRemoteAlbums] = useState<YtmCardItem[]>([]);
+  const [remoteArtists, setRemoteArtists] = useState<YtmCardItem[]>([]);
+  const [remotePlaylists, setRemotePlaylists] = useState<YtmCardItem[]>([]);
 
-  const q = query.trim().toLowerCase();
-
+  // Pick up quick search from desktop Sidebar
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed || trimmed.length < 2 || settings.localOnlyMode) {
-      setOnlineResults([]);
-      setOnlineSource('');
-      setSearching(false);
+    if (pendingSearchQuery.trim()) {
+      setQuery(pendingSearchQuery.trim());
+      setPendingSearchQuery('');
+    }
+  }, [pendingSearchQuery, setPendingSearchQuery]);
+
+  const q = query.trim();
+  const qLower = q.toLowerCase();
+
+  // Live YouTube Music search suggestions + debounced full search
+  useEffect(() => {
+    if (!q || settings.localOnlyMode) {
+      setSuggestions([]);
+      setRemoteSongs([]);
+      setRemoteAlbums([]);
+      setRemoteArtists([]);
+      setRemotePlaylists([]);
       return;
     }
 
     let cancelled = false;
-    setSearching(true);
-    const timer = window.setTimeout(async () => {
-      const res = await searchOnline(trimmed);
-      if (!cancelled) {
-        setOnlineResults(res.tracks);
-        setOnlineSource(res.source);
-        setSearching(false);
-      }
-    }, 350);
+    const suggestTimer = window.setTimeout(() => {
+      fetchYtmSuggestions(q)
+        .then((list) => {
+          if (!cancelled) setSuggestions(list);
+        })
+        .catch(() => {});
+    }, 180);
+
+    const searchTimer = window.setTimeout(() => {
+      setLoadingRemote(true);
+      searchYtmCatalog(q, scope)
+        .then((res) => {
+          if (cancelled) return;
+          const mappedSongs = res.songs.map(ytmTrackToSong);
+          registerSongs(mappedSongs);
+          setRemoteSongs(mappedSongs);
+          setRemoteAlbums(res.albums);
+          setRemoteArtists(res.artists);
+          setRemotePlaylists(res.playlists);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSongs([]);
+            setRemoteAlbums([]);
+            setRemoteArtists([]);
+            setRemotePlaylists([]);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingRemote(false);
+        });
+    }, 320);
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(suggestTimer);
+      window.clearTimeout(searchTimer);
     };
-  }, [query, settings.localOnlyMode, searchOnline]);
+  }, [q, scope, settings.localOnlyMode, registerSongs]);
 
-  const localResults = useMemo(() => {
-    if (!q) return null;
-    return {
-      songs: allSongs.filter(
-        (s) =>
-          s.title.toLowerCase().includes(q) ||
-          s.artist.toLowerCase().includes(q) ||
-          s.album.toLowerCase().includes(q) ||
-          s.genre.toLowerCase().includes(q)
-      ),
-      albums: albums.filter(
-        (a) => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q)
-      ),
-      artists: artists.filter(
-        (a) => a.name.toLowerCase().includes(q) || a.genre.toLowerCase().includes(q)
-      ),
-    };
-  }, [q, allSongs, albums, artists]);
+  // Local matches (imported files + local playlists/albums)
+  const localMatchedSongs = useMemo(
+    () =>
+      qLower
+        ? songs.filter(
+            (s) =>
+              (s.isLocal || settings.localOnlyMode) &&
+              (s.title.toLowerCase().includes(qLower) ||
+                s.artist.toLowerCase().includes(qLower) ||
+                s.album.toLowerCase().includes(qLower)),
+          )
+        : [],
+    [songs, qLower, settings.localOnlyMode],
+  );
 
-  const mergedSongs = useMemo(() => {
-    if (!q) return [];
+  const localMatchedAlbums = useMemo(
+    () =>
+      qLower
+        ? albums.filter(
+            (a) =>
+              a.title.toLowerCase().includes(qLower) ||
+              a.artist.toLowerCase().includes(qLower) ||
+              a.genre.toLowerCase().includes(qLower),
+          )
+        : [],
+    [albums, qLower],
+  );
+
+  const localMatchedArtists = useMemo(
+    () => (qLower ? artists.filter((a) => a.name.toLowerCase().includes(qLower)) : []),
+    [artists, qLower],
+  );
+
+  const localMatchedPlaylists = useMemo(
+    () =>
+      qLower
+        ? playlists.filter(
+            (p) => p.title.toLowerCase().includes(qLower) || p.subtitle.toLowerCase().includes(qLower),
+          )
+        : [],
+    [playlists, qLower],
+  );
+
+  const combinedSongs = useMemo(() => {
     const map = new Map<string, Song>();
-    for (const s of onlineResults) map.set(s.id, s);
-    for (const s of localResults?.songs ?? []) {
+    for (const s of [...localMatchedSongs, ...remoteSongs]) {
       if (!map.has(s.id)) map.set(s.id, s);
     }
     return Array.from(map.values());
-  }, [q, onlineResults, localResults]);
+  }, [localMatchedSongs, remoteSongs]);
+
+  const scopes: { id: SearchScope; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'songs', label: 'Songs' },
+    { id: 'albums', label: 'Albums' },
+    { id: 'artists', label: 'Artists' },
+    { id: 'playlists', label: 'Playlists' },
+  ];
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (query.trim()) addSearchHistory(query.trim());
+    if (query.trim()) addSearchQuery(query.trim());
+  };
+
+  const openRemoteCard = (card: YtmCardItem) => {
+    if (card.type === 'song' || card.videoId) {
+      const s = ytmCardToSong(card);
+      playSong(s);
+      return;
+    }
+    setDetailRoute({
+      type: card.type === 'artist' ? 'artist' : card.type === 'album' ? 'album' : 'playlist',
+      id: card.browseId || card.id,
+      remote: true,
+      title: card.title,
+      artworkUrl: card.artworkUrl,
+    });
   };
 
   return (
-    <div className="px-4 md:px-7 py-5 max-w-5xl mx-auto space-y-6 pb-36">
-      {/* Liquid Glass Search Input */}
+    <div className="space-y-6">
+      <div>
+        <div className="flex items-center gap-2">
+          <h1 className="text-3xl sm:text-[34px] font-extrabold tracking-tight">Search</h1>
+          {!settings.localOnlyMode && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--convx-accent)]/12 text-[var(--convx-accent)]">
+              <Globe className="w-3 h-3" />
+              YouTube Music
+            </span>
+          )}
+        </div>
+        <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
+          Search millions of songs, albums, artists, and playlists worldwide plus your local library
+        </p>
+      </div>
+
       <form onSubmit={handleSubmit} className="relative">
-        <SearchIcon className="w-5 h-5 absolute left-4 top-1/2 -translate-y-1/2 text-[var(--convx-text-tertiary)]" />
+        <Search className="w-5 h-5 absolute left-4 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none" />
         <input
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Buscar cualquier canción, artista o álbum en YouTube Music..."
-          className="w-full pl-12 pr-12 py-3.5 rounded-full convx-glass-subtle text-[15px] outline-none focus:border-white/30 placeholder:text-[var(--convx-text-tertiary)]"
+          placeholder="Search any song, artist, album, or vibe…"
+          className="w-full h-12 pl-12 pr-11 rounded-2xl bg-[var(--convx-card)] border border-black/[0.08] dark:border-white/[0.12] text-[15px] focus:outline-none focus:ring-2 focus:ring-[var(--convx-accent)]"
         />
-        {searching && (
-          <Loader2 className="w-4 h-4 animate-spin absolute right-11 top-1/2 -translate-y-1/2 text-[var(--convx-text-secondary)]" />
-        )}
         {query && (
           <button
             type="button"
             onClick={() => setQuery('')}
-            className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 rounded-full hover:bg-white/10 text-[var(--convx-text-secondary)] cursor-pointer"
+            aria-label="Clear search"
+            className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
           >
             <X className="w-4 h-4" />
           </button>
         )}
       </form>
 
-      {/* Search Results */}
-      {q ? (
-        <div className="space-y-6">
-          {searching && mergedSongs.length === 0 ? (
-            <div className="text-center py-16 text-[var(--convx-text-secondary)] flex items-center justify-center gap-2">
-              <Loader2 className="w-5 h-5 animate-spin" />
-              <span>Buscando en YouTube Music...</span>
-            </div>
-          ) : mergedSongs.length === 0 &&
-            (localResults?.albums.length ?? 0) === 0 &&
-            (localResults?.artists.length ?? 0) === 0 ? (
-            <div className="text-center py-16 text-[var(--convx-text-secondary)]">
-              No hay resultados para &ldquo;{query}&rdquo;
-            </div>
-          ) : (
-            <>
-              {mergedSongs.length > 0 && (
-                <section className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[18px] font-bold">Canciones</h3>
-                    {onlineSource && (
-                      <span className="text-[11.5px] uppercase tracking-wider text-[var(--convx-text-tertiary)] font-semibold">
-                        Motor: {onlineSource}
-                      </span>
-                    )}
-                  </div>
-                  <div className="convx-glass-subtle rounded-[20px] p-2 space-y-0.5">
-                    {mergedSongs.map((song) => (
-                      <SongRow
-                        key={song.id}
-                        song={song}
-                        queueContext={mergedSongs}
-                        onAddToPlaylist={onAddToPlaylist}
-                      />
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {localResults && localResults.albums.length > 0 && (
-                <section className="space-y-3">
-                  <h3 className="text-[18px] font-bold">Albums</h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-                    {localResults.albums.map((album) => (
-                      <button
-                        key={album.id}
-                        onClick={() => onOpenAlbum(album)}
-                        className="text-left group cursor-pointer"
-                      >
-                        <Artwork
-                          palette={album.palette}
-                          seed={album.artworkSvgSeed}
-                          thumbnailUrl={album.thumbnailUrl}
-                          title={album.title}
-                          className="w-full aspect-square mb-2 group-hover:scale-[1.02] transition-transform"
-                          rounded="md"
-                        />
-                        <div className="text-[14px] font-semibold truncate">{album.title}</div>
-                        <div className="text-[12px] text-[var(--convx-text-secondary)] truncate">
-                          {album.artist}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {localResults && localResults.artists.length > 0 && (
-                <section className="space-y-3">
-                  <h3 className="text-[18px] font-bold">Artists</h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-                    {localResults.artists.map((artist) => (
-                      <button
-                        key={artist.id}
-                        onClick={() => onOpenArtist(artist)}
-                        className="flex flex-col items-center p-4 rounded-2xl convx-glass-subtle hover:bg-white/12 transition-colors cursor-pointer"
-                      >
-                        <Artwork
-                          palette={artist.palette}
-                          seed={artist.artworkSvgSeed}
-                          thumbnailUrl={artist.thumbnailUrl}
-                          title={artist.name}
-                          className="w-24 h-24 mb-2.5"
-                          rounded="full"
-                        />
-                        <div className="text-[14px] font-semibold text-center">{artist.name}</div>
-                        <div className="text-[12px] text-[var(--convx-text-secondary)]">
-                          {artist.genre}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-            </>
-          )}
+      {/* Autocomplete Suggestions */}
+      {q && suggestions.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          {suggestions.map((sug) => (
+            <button
+              key={sug}
+              type="button"
+              onClick={() => {
+                setQuery(sug);
+                addSearchQuery(sug);
+              }}
+              className="px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] text-xs font-medium whitespace-nowrap shrink-0 transition"
+            >
+              {sug}
+            </button>
+          ))}
         </div>
-      ) : (
-        <>
-          {/* Recent Searches */}
-          {searchHistory.length > 0 && (
-            <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[16px] font-bold">Recent Searches</h3>
+      )}
+
+      <div className="flex items-center gap-1 p-1 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] overflow-x-auto w-fit max-w-full">
+        {scopes.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            onClick={() => setScope(s.id)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              scope === s.id
+                ? 'bg-[var(--convx-card)] text-neutral-900 dark:text-white shadow-sm'
+                : 'text-neutral-600 dark:text-neutral-300'
+            }`}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      {!q ? (
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold">Recent Searches</h2>
+            {searchHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={clearSearchHistory}
+                className="text-xs font-medium text-[var(--convx-accent)] hover:underline"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {searchHistory.length === 0 ? (
+            <p className="text-sm text-neutral-500">No recent searches yet.</p>
+          ) : (
+            <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+              {searchHistory.map((item) => (
                 <button
-                  onClick={clearSearchHistory}
-                  className="text-[12.5px] text-[var(--convx-text-secondary)] hover:text-[var(--convx-text)] flex items-center gap-1 cursor-pointer"
+                  key={item}
+                  type="button"
+                  onClick={() => setQuery(item)}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear
+                  <Clock className="w-4 h-4 text-neutral-400 shrink-0" />
+                  <span className="truncate">{item}</span>
                 </button>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
+        <div className="space-y-7">
+          {loadingRemote && (
+            <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />
+              Searching global music catalog…
+            </div>
+          )}
+
+          {!loadingRemote &&
+            combinedSongs.length === 0 &&
+            remoteAlbums.length === 0 &&
+            localMatchedAlbums.length === 0 &&
+            remoteArtists.length === 0 &&
+            localMatchedArtists.length === 0 &&
+            remotePlaylists.length === 0 &&
+            localMatchedPlaylists.length === 0 && (
+              <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-8 text-center">
+                <p className="text-sm text-neutral-500">No results found for &ldquo;{query}&rdquo;</p>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {searchHistory.map((item) => (
+            )}
+
+          {(scope === 'all' || scope === 'songs') && combinedSongs.length > 0 && (
+            <section>
+              <h2 className="text-lg font-bold mb-2">Songs</h2>
+              <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-2">
+                {combinedSongs.map((song) => (
+                  <SongRow key={song.id} song={song} queueContext={combinedSongs} />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {(scope === 'all' || scope === 'albums') && (remoteAlbums.length > 0 || localMatchedAlbums.length > 0) && (
+            <section>
+              <h2 className="text-lg font-bold mb-3">Albums</h2>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                {remoteAlbums.map((alb) => (
                   <button
-                    key={item}
-                    onClick={() => setQuery(item)}
-                    className="px-3.5 py-1.5 rounded-full convx-glass-subtle hover:bg-white/15 text-[13px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    key={alb.id}
+                    type="button"
+                    onClick={() => openRemoteCard(alb)}
+                    className="text-left group"
                   >
-                    <Clock className="w-3.5 h-3.5 text-[var(--convx-text-tertiary)]" />
-                    {item}
+                    <ArtworkImage src={alb.artworkUrl} alt={alb.title} className="aspect-square rounded-2xl mb-2 group-hover:scale-[1.02] transition-transform" />
+                    <p className="text-sm font-semibold truncate">{alb.title}</p>
+                    <p className="text-xs text-neutral-500 truncate">{alb.subtitle}</p>
+                  </button>
+                ))}
+                {localMatchedAlbums.map((alb) => (
+                  <button
+                    key={alb.id}
+                    type="button"
+                    onClick={() => setDetailRoute({ type: 'album', id: alb.id })}
+                    className="text-left"
+                  >
+                    <ArtworkImage src={alb.artworkUrl} alt={alb.title} className="aspect-square rounded-2xl mb-2" />
+                    <p className="text-sm font-semibold truncate">{alb.title}</p>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {joinByBullet(alb.artist, String(alb.year))}
+                    </p>
                   </button>
                 ))}
               </div>
             </section>
           )}
 
-          {/* Browse Moods & Genres */}
-          <section className="space-y-3">
-            <h3 className="text-[20px] font-bold">Browse Categories</h3>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5">
-              {MOODS_AND_GENRES.map((cat) => (
-                <button
-                  key={cat.id}
-                  onClick={() => {
-                    setQuery(cat.title);
-                    addSearchHistory(cat.title);
-                  }}
-                  className="relative overflow-hidden h-24 rounded-2xl p-4 text-left border border-white/10 hover:scale-[1.02] transition-transform cursor-pointer"
-                  style={{
-                    background: `linear-gradient(135deg, ${cat.bg} 0%, ${cat.color}44 100%)`,
-                  }}
-                >
-                  <span className="text-[15px] font-bold text-white relative z-10">{cat.title}</span>
-                  <div
-                    className="absolute -right-4 -bottom-4 w-20 h-20 rounded-full opacity-40 blur-md"
-                    style={{ backgroundColor: cat.color }}
-                  />
-                </button>
-              ))}
-            </div>
-          </section>
-        </>
+          {(scope === 'all' || scope === 'artists') && (remoteArtists.length > 0 || localMatchedArtists.length > 0) && (
+            <section>
+              <h2 className="text-lg font-bold mb-3">Artists</h2>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                {remoteArtists.map((artist) => (
+                  <button
+                    key={artist.id}
+                    type="button"
+                    onClick={() => openRemoteCard(artist)}
+                    className="text-center group"
+                  >
+                    <ArtworkImage src={artist.artworkUrl} alt={artist.title} className="aspect-square rounded-full mb-2 group-hover:scale-[1.02] transition-transform" />
+                    <p className="text-sm font-semibold truncate">{artist.title}</p>
+                    <p className="text-xs text-neutral-500 truncate">{artist.subtitle}</p>
+                  </button>
+                ))}
+                {localMatchedArtists.map((artist) => (
+                  <button
+                    key={artist.id}
+                    type="button"
+                    onClick={() => setDetailRoute({ type: 'artist', id: artist.id })}
+                    className="text-center"
+                  >
+                    <ArtworkImage src={artist.artworkUrl} alt={artist.name} className="aspect-square rounded-full mb-2" />
+                    <p className="text-sm font-semibold truncate">{artist.name}</p>
+                    <p className="text-xs text-neutral-500 truncate">{artist.monthlyListeners}</p>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {(scope === 'all' || scope === 'playlists') && (remotePlaylists.length > 0 || localMatchedPlaylists.length > 0) && (
+            <section>
+              <h2 className="text-lg font-bold mb-3">Playlists</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {remotePlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => openRemoteCard(pl)}
+                    className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] text-left hover:border-black/15 dark:hover:border-white/20 transition"
+                  >
+                    <ArtworkImage src={pl.artworkUrl} alt={pl.title} className="w-12 h-12 rounded-xl shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold truncate">{pl.title}</p>
+                      <p className="text-xs text-neutral-500 truncate">{pl.subtitle || 'YouTube Music Playlist'}</p>
+                    </div>
+                  </button>
+                ))}
+                {localMatchedPlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => setDetailRoute({ type: 'playlist', id: pl.id })}
+                    className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] text-left"
+                  >
+                    <ArtworkImage src={pl.artworkUrl} alt={pl.title} className="w-12 h-12 rounded-xl shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold truncate">{pl.title}</p>
+                      <p className="text-xs text-neutral-500 tabular-nums">{pl.songIds.length} songs</p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
       )}
     </div>
   );

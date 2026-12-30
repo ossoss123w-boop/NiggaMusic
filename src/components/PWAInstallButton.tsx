@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
-import { Download, Share, Smartphone, X } from 'lucide-react';
-import { usePlayer } from '../context/PlayerContext';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import { Download, Smartphone, WifiOff } from 'lucide-react';
+import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
+  showGuideFallback?: boolean;
 }
 
-export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false }) => {
-  const { settings } = usePlayer();
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
+  compact = false,
+  showGuideFallback = false,
+}) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
@@ -16,79 +18,96 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
     return null;
   }
 
-  const handleClick = async () => {
-    if (isInstallable) {
-      await install();
-    } else {
-      setShowGuide(true);
-    }
-  };
-
-  return (
-    <>
+  if (isInstallable) {
+    return (
       <button
         type="button"
-        onClick={handleClick}
-        className={`flex items-center gap-1.5 rounded-full font-semibold transition-all cursor-pointer ${
+        onClick={install}
+        title="Install Convx Music app"
+        className={
           compact
-            ? 'px-3 py-1.5 text-[12px] convx-glass-subtle hover:bg-white/15'
-            : 'px-4 py-2 text-[13px] text-white shadow-md hover:opacity-90'
-        }`}
-        style={compact ? { color: settings.accentColor } : { backgroundColor: settings.accentColor }}
-        title="Instalar App (PWA) para reproducción en segundo plano"
+            ? 'min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-[var(--convx-accent)] text-white text-xs font-semibold shadow-sm hover:opacity-95 transition'
+            : 'w-full h-10 px-3.5 rounded-xl bg-[var(--convx-accent)] text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-sm hover:opacity-95 transition'
+        }
       >
-        {isIOS ? <Smartphone className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
-        <span>{compact ? 'Instalar' : 'Instalar App'}</span>
+        <Download className="w-4 h-4 shrink-0" />
+        {!compact && <span>Install App</span>}
       </button>
+    );
+  }
 
-      {showGuide && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-[24px] convx-glass p-6 space-y-4 border border-white/15 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[17px] font-bold">Instalar Convx Music</h3>
+  if (isIOS || showGuideFallback) {
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => setShowGuide(true)}
+          title={isIOS ? 'Install on iOS' : 'How to install app'}
+          className={
+            compact
+              ? 'min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-neutral-700 dark:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition'
+              : 'w-full h-10 px-3.5 rounded-xl bg-black/[0.06] dark:bg-white/[0.08] text-xs font-semibold flex items-center justify-center gap-2 hover:bg-black/10 dark:hover:bg-white/15 transition'
+          }
+        >
+          <Smartphone className="w-4 h-4 shrink-0" />
+          {!compact && <span>{isIOS ? 'Install on iOS' : 'Install App'}</span>}
+        </button>
+
+        {showGuide && (
+          <div
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+            onClick={() => setShowGuide(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-3xl bg-[var(--convx-card)] border border-black/10 dark:border-white/12 p-6 shadow-2xl space-y-3"
+            >
+              <h3 className="text-lg font-bold tracking-tight">
+                {isIOS ? 'Install on iPhone / iPad' : 'Install Convx Music'}
+              </h3>
+              {isIOS ? (
+                <p className="text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                  1. Tap the <strong>Share</strong> button in Safari&apos;s toolbar.
+                  <br />
+                  2. Scroll down and tap <strong>Add to Home Screen</strong>.
+                  <br />
+                  3. Open Convx from your Home Screen for uninterrupted lock-screen playback.
+                </p>
+              ) : (
+                <p className="text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                  Open your browser menu (<strong>⋮</strong> in Chrome or address bar install icon) and select{' '}
+                  <strong>Install app</strong> / <strong>Add to Home screen</strong> for standalone background playback.
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => setShowGuide(false)}
-                className="p-1.5 rounded-full hover:bg-white/10 cursor-pointer"
+                className="w-full h-10 rounded-xl bg-[var(--convx-accent)] text-white text-xs font-semibold"
               >
-                <X className="w-4 h-4" />
+                Got it
               </button>
             </div>
-
-            {isIOS ? (
-              <div className="text-[13.5px] text-[var(--convx-text-secondary)] space-y-2.5 leading-relaxed">
-                <p>Instálala en tu iPhone o iPad para escuchar con la pantalla bloqueada:</p>
-                <p className="flex items-center gap-2 text-[var(--convx-text)] font-medium">
-                  <Share className="w-4 h-4 shrink-0" style={{ color: settings.accentColor }} />
-                  1. Pulsa el botón <strong>Compartir</strong> en Safari.
-                </p>
-                <p className="text-[var(--convx-text)] font-medium">
-                  2. Desliza y pulsa <strong>Añadir a pantalla de inicio</strong>.
-                </p>
-              </div>
-            ) : (
-              <div className="text-[13.5px] text-[var(--convx-text-secondary)] space-y-2.5 leading-relaxed">
-                <p>
-                  Abre el menú de tu navegador (⋮ o icono de instalar en la barra de direcciones) y selecciona{' '}
-                  <strong className="text-[var(--convx-text)]">Instalar Convx Music</strong>.
-                </p>
-                <p className="text-[12px]">
-                  Al abrirla como app instalada tendrás controles en pantalla de bloqueo y paso automático de canciones en segundo plano.
-                </p>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setShowGuide(false)}
-              className="w-full py-2.5 rounded-full font-semibold text-[13.5px] text-white cursor-pointer"
-              style={{ backgroundColor: settings.accentColor }}
-            >
-              Entendido
-            </button>
           </div>
-        </div>
-      )}
-    </>
+        )}
+      </>
+    );
+  }
+
+  return null;
+};
+
+export const OfflineIndicator: React.FC = () => {
+  const isOnline = useOnlineStatus();
+
+  if (isOnline) return null;
+
+  return (
+    <div
+      role="status"
+      className="fixed top-4 left-1/2 -translate-x-1/2 z-[65] flex items-center gap-2 rounded-full bg-amber-500/95 backdrop-blur-md px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg whitespace-nowrap"
+    >
+      <WifiOff className="w-3.5 h-3.5 shrink-0" />
+      <span>Sin conexión · Escuchando canciones guardadas en offline</span>
+    </div>
   );
 };

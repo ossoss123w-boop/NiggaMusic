@@ -1,37 +1,341 @@
-import express from "express";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { createApiRouter } from "./server/api-routes.ts";
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import {
+  getSyncedLyrics,
+  getYtmAlbum,
+  getYtmArtist,
+  getYtmExplore,
+  getYtmHome,
+  getYtmPlaylist,
+  getYtmSuggestions,
+  getYtmUpNext,
+  resolveTrackAudio,
+  searchYtm,
+} from './server/musicProvider.ts';
+import { resolveMusicVideo } from './server/videoResolver.ts';
+import {
+  extractPlaylistFromUrl,
+  matchRawTracksBatch,
+  RawImportedTrack,
+} from './server/playlistImporter.ts';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const isProd = process.env.NODE_ENV === "production";
-const PORT = 3000;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
-  app.disable("x-powered-by");
-  app.set("trust proxy", true);
+  app.use(express.json({ limit: '256kb' }));
 
-  app.use("/api", createApiRouter());
+  // Health check
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, provider: 'ytm+multi', timestamp: Date.now() });
+  });
 
-  if (!isProd) {
-    const { createServer: createViteServer } = await import("vite");
+  // YouTube Music Home Feed
+  app.get('/api/ytm/home', async (_req, res) => {
+    try {
+      const data = await getYtmHome();
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load YouTube Music home' });
+    }
+  });
+
+  // YouTube Music Explore & Charts
+  app.get('/api/ytm/explore', async (_req, res) => {
+    try {
+      const data = await getYtmExplore();
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load YouTube Music explore' });
+    }
+  });
+
+  // YouTube Music Global Search
+  app.get('/api/ytm/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 120);
+    const scopeRaw = String(req.query.scope || 'all');
+    const scope = (['all', 'songs', 'albums', 'artists', 'playlists'].includes(scopeRaw)
+      ? scopeRaw
+      : 'all') as 'all' | 'songs' | 'albums' | 'artists' | 'playlists';
+
+    if (!q) {
+      res.json({ songs: [], albums: [], artists: [], playlists: [] });
+      return;
+    }
+
+    try {
+      const data = await searchYtm(q, scope);
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Search failed' });
+    }
+  });
+
+  // YouTube Music Live Suggestions
+  app.get('/api/ytm/suggest', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 120);
+    if (!q) {
+      res.json({ suggestions: [] });
+      return;
+    }
+    try {
+      const suggestions = await getYtmSuggestions(q);
+      res.json({ suggestions });
+    } catch {
+      res.json({ suggestions: [] });
+    }
+  });
+
+  // YouTube Music Album Detail
+  app.get('/api/ytm/album/:id', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid album id' });
+      return;
+    }
+    try {
+      const album = await getYtmAlbum(id);
+      res.json(album);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load album' });
+    }
+  });
+
+  // YouTube Music Artist Detail
+  app.get('/api/ytm/artist/:id', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid artist id' });
+      return;
+    }
+    try {
+      const artist = await getYtmArtist(id);
+      res.json(artist);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load artist' });
+    }
+  });
+
+  // YouTube Music Playlist Detail
+  app.get('/api/ytm/playlist/:id', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,100}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid playlist id' });
+      return;
+    }
+    try {
+      const playlist = await getYtmPlaylist(id);
+      res.json(playlist);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load playlist' });
+    }
+  });
+
+  // YouTube Music Radio / Up Next
+  app.get('/api/ytm/upnext/:videoId', async (req, res) => {
+    const videoId = String(req.params.videoId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
+      res.status(400).json({ error: 'Invalid videoId' });
+      return;
+    }
+    try {
+      const tracks = await getYtmUpNext(videoId);
+      res.json({ tracks });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load Up Next queue' });
+    }
+  });
+
+  // Synchronized Lyrics (LRCLIB + YouTube Music fallback)
+  app.get('/api/lyrics', async (req, res) => {
+    const title = String(req.query.title || '').trim().slice(0, 140);
+    const artist = String(req.query.artist || '').trim().slice(0, 140);
+    const videoId = String(req.query.videoId || '').trim().slice(0, 32);
+    const durationSec = Number(req.query.duration || 0);
+
+    if (!title) {
+      res.status(400).json({ error: 'Missing title' });
+      return;
+    }
+
+    try {
+      const data = await getSyncedLyrics({ title, artist, videoId, durationSec });
+      res.json(data);
+    } catch {
+      res.json({ syncedLyrics: null, plainLyrics: null, source: 'none' });
+    }
+  });
+
+  // Official Music Video visual lookup (audio remains on Dual-Deck engine)
+  app.get('/api/video/resolve', async (req, res) => {
+    const title = String(req.query.title || '').trim().slice(0, 140);
+    const artist = String(req.query.artist || '').trim().slice(0, 140);
+    const fallbackVideoId = String(req.query.videoId || '').trim().slice(0, 32);
+
+    if (!title) {
+      res.status(400).json({ error: 'Missing title' });
+      return;
+    }
+
+    try {
+      const data = await resolveMusicVideo({ title, artist, fallbackVideoId });
+      res.json(data);
+    } catch {
+      res.json({ videoId: fallbackVideoId, title, isMusicVideo: false });
+    }
+  });
+
+  // Universal Playlist Importer: Step 1 (extract full tracklist from any platform URL)
+  app.post('/api/playlist/extract', async (req, res) => {
+    const rawUrl = String(req.body?.url || '').trim().slice(0, 1200);
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Introduce el enlace de la playlist.' });
+      return;
+    }
+
+    try {
+      const extracted = await extractPlaylistFromUrl(rawUrl);
+      res.json(extracted);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'No se pudo leer la playlist desde este enlace.',
+      });
+    }
+  });
+
+  // Universal Playlist Importer: Step 2 (match batches of extracted tracks onto playable YTM/YT IDs)
+  app.post('/api/playlist/match-batch', async (req, res) => {
+    const rawList = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 20) : [];
+    const sanitized: RawImportedTrack[] = rawList
+      .map((item: Partial<RawImportedTrack>) => ({
+        index: Number.isFinite(Number(item?.index)) ? Number(item.index) : 0,
+        title: String(item?.title || '').trim().slice(0, 200),
+        artist: String(item?.artist || '').trim().slice(0, 200),
+        album: item?.album ? String(item.album).trim().slice(0, 200) : undefined,
+        durationSec: Number.isFinite(Number(item?.durationSec)) ? Number(item.durationSec) : undefined,
+        artworkUrl:
+          typeof item?.artworkUrl === 'string' && /^https?:\/\//i.test(item.artworkUrl)
+            ? item.artworkUrl.slice(0, 500)
+            : undefined,
+        videoId:
+          typeof item?.videoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(item.videoId)
+            ? item.videoId
+            : undefined,
+        matchedTrack: item?.matchedTrack,
+      }))
+      .filter((t: RawImportedTrack) => Boolean(t.title));
+
+    if (sanitized.length === 0) {
+      res.json({ results: [] });
+      return;
+    }
+
+    try {
+      const results = await matchRawTracksBatch(sanitized);
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Error buscando coincidencias de canciones.',
+      });
+    }
+  });
+
+  // Pre-warm upcoming tracks in server cache so background track transitions have zero latency
+  app.post('/api/music/prepare', async (req, res) => {
+    const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 3) : [];
+    const results = await Promise.all(
+      tracks.map(async (t: { videoId?: string; title?: string; artist?: string; durationSec?: number }) => {
+        const videoId = String(t?.videoId || '').trim().slice(0, 32);
+        const title = String(t?.title || '').trim().slice(0, 140);
+        const artist = String(t?.artist || '').trim().slice(0, 140);
+        const durationSec = Number(t?.durationSec || 0);
+        if (!title) return null;
+        const cached = await resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null);
+        return cached
+          ? { videoId, ready: true, provider: cached.provider, isPreview: cached.isPreview }
+          : { videoId, ready: false };
+      }),
+    );
+    res.json({ prepared: results.filter(Boolean) });
+  });
+
+  // HTTP Range-capable audio stream endpoint
+  app.get('/api/music/stream', async (req, res) => {
+    const videoId = String(req.query.videoId || '').trim().slice(0, 32);
+    const title = String(req.query.title || '').trim().slice(0, 140);
+    const artist = String(req.query.artist || '').trim().slice(0, 140);
+    const durationSec = Number(req.query.duration || 0);
+
+    if (!title && !videoId) {
+      res.status(400).json({ error: 'Missing track metadata' });
+      return;
+    }
+
+    const meta = await resolveTrackAudio({ videoId, title, artist, durationSec }).catch(() => null);
+    if (!meta || !fs.existsSync(meta.filePath)) {
+      res.status(404).json({ error: 'Audio stream unavailable for this track' });
+      return;
+    }
+
+    const fileSize = meta.size;
+    const range = req.headers.range;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', meta.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Convx-Provider', meta.provider);
+    res.setHeader('X-Convx-Preview', meta.isPreview ? '1' : '0');
+
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+      if (start >= fileSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(meta.filePath, { start, end }).pipe(res);
+    } else {
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      fs.createReadStream(meta.filePath).pipe(res);
+    }
+  });
+
+  if (IS_PROD) {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, "dist");
-    app.use(express.static(distDir));
-    app.get("/{*splat}", (_req, res) => {
-      res.sendFile(path.join(distDir, "index.html"));
-    });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`BY MONTA server running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Convx Music server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

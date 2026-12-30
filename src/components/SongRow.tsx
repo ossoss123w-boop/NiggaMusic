@@ -1,23 +1,23 @@
 import React from 'react';
-import { Heart, ListPlus, Play, PlusCircle } from 'lucide-react';
-import { usePlayer } from '../context/PlayerContext';
+import { CheckCircle2, Heart, Loader2, MoreHorizontal, Pause, Play } from 'lucide-react';
 import { Song } from '../types/music';
-import { formatDuration } from '../utils/format';
-import { Artwork } from './Artwork';
+import { useMusic } from '../state/MusicContext';
+import { ArtworkImage } from './ArtworkImage';
+import { formatTime, joinByBullet } from '../utils/format';
 
 interface SongRowProps {
   song: Song;
-  queueContext?: Song[];
   index?: number;
-  onAddToPlaylist?: (song: Song) => void;
+  queueContext?: Song[];
+  showArtwork?: boolean;
   trailingAction?: React.ReactNode;
 }
 
 export const SongRow: React.FC<SongRowProps> = ({
   song,
-  queueContext,
   index,
-  onAddToPlaylist,
+  queueContext,
+  showArtwork = true,
   trailingAction,
 }) => {
   const {
@@ -25,17 +25,20 @@ export const SongRow: React.FC<SongRowProps> = ({
     isPlaying,
     playSong,
     togglePlayPause,
-    toggleLike,
-    isLiked,
-    addToQueueNext,
-    settings,
-  } = usePlayer();
+    likedSongIds,
+    toggleLikeSong,
+    setContextSong,
+    offlineSongIds,
+    downloadingOfflineIds,
+  } = useMusic();
 
-  const active = currentSong?.id === song.id;
-  const liked = isLiked(song.id);
+  const isCurrent = currentSong?.id === song.id;
+  const isLiked = likedSongIds.includes(song.id);
+  const isOfflineSaved = offlineSongIds.includes(song.id);
+  const isDownloadingOffline = downloadingOfflineIds.includes(song.id);
 
   const handleRowClick = () => {
-    if (active) {
+    if (isCurrent) {
       togglePlayPause();
     } else {
       playSong(song, queueContext);
@@ -44,83 +47,111 @@ export const SongRow: React.FC<SongRowProps> = ({
 
   return (
     <div
-      className={`group flex items-center gap-3 px-3 py-2 rounded-2xl transition-colors ${
-        active ? 'bg-white/12' : 'hover:bg-white/7'
+      onClick={handleRowClick}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleRowClick();
+        }
+      }}
+      className={`group flex items-center gap-3.5 px-3 py-2.5 rounded-xl cursor-pointer transition-colors duration-150 border-b border-black/[0.05] dark:border-white/[0.06] last:border-b-0 ${
+        isCurrent
+          ? 'bg-black/[0.05] dark:bg-white/[0.08]'
+          : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
       }`}
     >
-      {typeof index === 'number' && (
-        <span className="w-5 text-center text-[12px] font-semibold tabular-nums text-[var(--convx-text-tertiary)]">
-          {index + 1}
-        </span>
+      {index !== undefined && (
+        <div className="w-6 text-center shrink-0 tabular-nums text-xs font-medium text-neutral-500 dark:text-neutral-400">
+          {isCurrent && isPlaying ? (
+            <Pause className="w-3.5 h-3.5 mx-auto text-[var(--convx-accent)]" />
+          ) : isCurrent ? (
+            <Play className="w-3.5 h-3.5 mx-auto text-[var(--convx-accent)]" />
+          ) : (
+            <span>{index + 1}</span>
+          )}
+        </div>
       )}
 
-      <button
-        onClick={handleRowClick}
-        className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
-      >
-        <div className="relative">
-          <Artwork
-            palette={song.palette}
-            seed={song.artworkSvgSeed}
-            thumbnailUrl={song.thumbnailUrl}
-            title={song.title}
-            className="w-12 h-12"
-            rounded="sm"
-            isActive={active}
-            isPlaying={active && isPlaying}
-          />
-          {!active && (
-            <div className="absolute inset-0 bg-black/35 rounded-[8px] opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-              <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+      {showArtwork && (
+        <div className="relative w-12 h-12 rounded-lg overflow-hidden shrink-0 bg-neutral-200 dark:bg-neutral-800">
+          <ArtworkImage src={song.artworkUrl} alt={song.title} className="w-full h-full" />
+          {isCurrent && (
+            <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
+              {isPlaying ? (
+                <Pause className="w-4 h-4 text-white fill-white" />
+              ) : (
+                <Play className="w-4 h-4 text-white fill-white" />
+              )}
             </div>
           )}
         </div>
+      )}
 
-        <div className="min-w-0 flex-1">
-          <div
-            className="text-[14.5px] font-semibold truncate"
-            style={active ? { color: settings.accentColor } : undefined}
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-1.5">
+          <p
+            className={`text-[15px] font-medium truncate ${
+              isCurrent ? 'text-[var(--convx-accent)]' : 'text-neutral-900 dark:text-white'
+            }`}
           >
             {song.title}
-          </div>
-          <div className="text-[12.5px] text-[var(--convx-text-secondary)] truncate">
-            {song.artist} · {song.album}
-          </div>
+          </p>
+          {song.explicit && (
+            <span
+              className="text-[10px] font-semibold px-1 rounded bg-neutral-200 dark:bg-neutral-700 text-neutral-600 dark:text-neutral-300 shrink-0"
+              title="Explicit"
+            >
+              E
+            </span>
+          )}
+          {isDownloadingOffline ? (
+            <span title="Guardando en offline" className="inline-flex shrink-0">
+              <Loader2 className="w-3.5 h-3.5 text-[var(--convx-accent)] animate-spin" />
+            </span>
+          ) : isOfflineSaved ? (
+            <span title="Disponible sin internet" className="inline-flex shrink-0">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            </span>
+          ) : null}
         </div>
-      </button>
+        <p className="text-[13px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+          {joinByBullet(
+            song.artist,
+            song.album,
+            `${Math.round(song.beatGrid.bpm)} BPM`,
+            song.lossless ? 'Lossless' : undefined,
+          )}
+        </p>
+      </div>
 
-      <div className="flex items-center gap-1 shrink-0">
-        <span className="hidden sm:inline text-[12px] tabular-nums text-[var(--convx-text-tertiary)] mr-2">
-          {formatDuration(song.durationSec)}
-        </span>
+      <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
         <button
-          onClick={() => toggleLike(song.id)}
-          className="p-1.5 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
-          title={liked ? 'Unlike' : 'Like'}
+          type="button"
+          onClick={() => toggleLikeSong(song.id)}
+          aria-label={isLiked ? 'Unlike song' : 'Like song'}
+          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-neutral-400 hover:text-[var(--convx-accent)] transition-colors"
         >
           <Heart
-            className={`w-4 h-4 ${
-              liked ? 'fill-[#FF453A] text-[#FF453A]' : 'text-[var(--convx-text-tertiary)]'
-            }`}
+            className={`w-4 h-4 ${isLiked ? 'fill-[var(--convx-accent)] text-[var(--convx-accent)]' : ''}`}
           />
         </button>
-        <button
-          onClick={() => addToQueueNext(song)}
-          className="p-1.5 rounded-full hover:bg-white/10 text-[var(--convx-text-tertiary)] hover:text-[var(--convx-text)] transition-colors cursor-pointer"
-          title="Play Next"
-        >
-          <ListPlus className="w-4 h-4" />
-        </button>
-        {onAddToPlaylist && (
-          <button
-            onClick={() => onAddToPlaylist(song)}
-            className="p-1.5 rounded-full hover:bg-white/10 text-[var(--convx-text-tertiary)] hover:text-[var(--convx-text)] transition-colors cursor-pointer"
-            title="Add to Playlist"
-          >
-            <PlusCircle className="w-4 h-4" />
-          </button>
-        )}
+
+        <span className="hidden sm:inline-block w-11 text-right text-xs tabular-nums text-neutral-500 dark:text-neutral-400">
+          {formatTime(song.durationSec)}
+        </span>
+
         {trailingAction}
+
+        <button
+          type="button"
+          onClick={() => setContextSong(song)}
+          aria-label={`More options for ${song.title}`}
+          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
+        >
+          <MoreHorizontal className="w-4 h-4" />
+        </button>
       </div>
     </div>
   );

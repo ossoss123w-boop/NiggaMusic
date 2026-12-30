@@ -1,29 +1,29 @@
-import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
-  resolve: {
-    alias: {
-      '@': path.resolve(import.meta.dirname, './src'),
-    },
-  },
   plugins: [
     react(),
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['apple-touch-icon.png', 'favicon.svg', 'brand-mark.png'],
+      includeAssets: [
+        'apple-touch-icon.png',
+        'pwa-192x192.png',
+        'pwa-512x512.png',
+        'pwa-maskable-512x512.png',
+        'assets/convx_LOGO.svg',
+      ],
       manifest: {
         id: '/',
-        name: 'BY MONTA',
-        short_name: 'BY MONTA',
+        name: 'Convx Music',
+        short_name: 'Convx',
         description:
-          'Streaming de música completo con YouTube Music, cola automática relacionada, letras sincronizadas, modo offline y reproducción en segundo plano.',
-        theme_color: '#0a0a0c',
-        background_color: '#0a0a0c',
+          'Streaming music player powered by YouTube Music catalog, dual-deck background playback, synced lyrics, and 10-band EQ.',
+        theme_color: '#09090B',
+        background_color: '#09090B',
         display: 'standalone',
         start_url: '/',
         scope: '/',
@@ -49,11 +49,29 @@ export default defineConfig({
         ],
       },
       workbox: {
-        navigateFallbackDenylist: [/^\/api\//],
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-        globIgnores: ['assets/aistudio/**', 'themes/covers/**'],
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,ttf,otf}'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+        navigateFallback: 'index.html',
+        navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
+          {
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+            handler: 'NetworkOnly',
+          },
+          {
+            urlPattern: /^https:\/\/(i\.ytimg\.com|lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|i\.scdn\.co)\/.*/i,
+            handler: 'StaleWhileRevalidate',
+            options: {
+              cacheName: 'artwork-cache',
+              expiration: {
+                maxEntries: 200,
+                maxAgeSeconds: 60 * 60 * 24 * 30,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: 'CacheFirst',
@@ -93,6 +111,6 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 3000,
-    allowedHosts: true,
+    hmr: false,
   },
 });

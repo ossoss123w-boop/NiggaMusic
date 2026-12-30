@@ -1,104 +1,215 @@
-import React from 'react';
-import { Flame, Play, TrendingUp } from 'lucide-react';
-import { Artwork } from '../components/Artwork';
+import React, { useMemo } from 'react';
+import { Loader2, Play, Radio, TrendingUp } from 'lucide-react';
+import { useMusic } from '../state/MusicContext';
+import { RADIO_STATIONS } from '../data/catalog';
+import { ArtworkImage } from '../components/ArtworkImage';
 import { SongRow } from '../components/SongRow';
-import { usePlayer } from '../context/PlayerContext';
-import { MOODS_AND_GENRES } from '../data/catalog';
-import { Album, Song } from '../types/music';
+import { YtmCardItem, ytmCardToSong, ytmTrackToSong } from '../services/ytmClient';
+import { joinByBullet } from '../utils/format';
 
-interface ExploreScreenProps {
-  onOpenAlbum: (album: Album) => void;
-  onAddToPlaylist: (song: Song) => void;
-}
+export const ExploreScreen: React.FC = () => {
+  const {
+    songs,
+    artists,
+    albums,
+    playSong,
+    setDetailRoute,
+    remoteExplore,
+    remoteLoading,
+    setActiveTab,
+    setPendingSearchQuery,
+  } = useMusic();
 
-export const ExploreScreen: React.FC<ExploreScreenProps> = ({ onOpenAlbum, onAddToPlaylist }) => {
-  const { allSongs, onlineTrending, onlineQuickPicks, albums, playSong, startRadioFromTrack, settings } =
-    usePlayer();
+  const charts = useMemo(() => {
+    if (remoteExplore?.trending && remoteExplore.trending.length > 0) {
+      return remoteExplore.trending.map(ytmTrackToSong);
+    }
+    return [...songs].sort((a, b) => (b.playCount ?? 0) - (a.playCount ?? 0));
+  }, [remoteExplore, songs]);
 
-  const chartTracks =
-    !settings.localOnlyMode && (onlineTrending.length > 0 || onlineQuickPicks.length > 0)
-      ? [...onlineTrending, ...onlineQuickPicks].slice(0, 12)
-      : allSongs.slice(0, 8);
+  const startStation = (seedSongIds: string[]) => {
+    const stationQueue = seedSongIds
+      .map((id) => songs.find((s) => s.id === id))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+    if (stationQueue[0]) playSong(stationQueue[0], stationQueue);
+  };
+
+  const openCard = (card: YtmCardItem) => {
+    if (card.type === 'song' || card.videoId) {
+      playSong(ytmCardToSong(card));
+      return;
+    }
+    setDetailRoute({
+      type: card.type === 'artist' ? 'artist' : card.type === 'album' ? 'album' : 'playlist',
+      id: card.browseId || card.id,
+      remote: true,
+      title: card.title,
+      artworkUrl: card.artworkUrl,
+    });
+  };
 
   return (
-    <div className="px-4 md:px-7 py-5 max-w-6xl mx-auto space-y-8 pb-36">
-      {/* Charts Section */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
+    <div className="space-y-9">
+      <div>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-3xl sm:text-[34px] font-extrabold tracking-tight">Explore</h1>
+          {remoteLoading && <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />}
+        </div>
+        <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
+          Live YouTube Music global charts, new releases, moods, and radio stations
+        </p>
+      </div>
+
+      {/* Live Trending Global Charts */}
+      <section>
+        <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
-            <TrendingUp className="w-5 h-5" style={{ color: settings.accentColor }} />
-            <h2 className="text-[20px] font-bold tracking-tight">Convx Top Charts</h2>
+            <TrendingUp className="w-5 h-5 text-[var(--convx-accent)]" />
+            <h2 className="text-xl font-bold tracking-tight">Top · Global Charts</h2>
           </div>
           <button
-            onClick={() => chartTracks[0] && playSong(chartTracks[0], chartTracks)}
-            className="px-3.5 py-1.5 rounded-full convx-glass-subtle hover:bg-white/15 text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => charts[0] && playSong(charts[0], charts)}
+            className="text-xs font-semibold text-[var(--convx-accent)] hover:underline"
           >
-            <Play className="w-3.5 h-3.5 fill-current" />
             Play Chart
           </button>
         </div>
-
-        <div className="convx-glass-subtle rounded-[20px] p-2 grid grid-cols-1 md:grid-cols-2 gap-1">
-          {chartTracks.slice(0, 10).map((song, idx) => (
-            <SongRow
-              key={song.id}
-              song={song}
-              index={idx}
-              queueContext={chartTracks}
-              onAddToPlaylist={onAddToPlaylist}
-            />
+        <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-2 sm:p-3">
+          {charts.slice(0, 10).map((song, idx) => (
+            <SongRow key={song.id} song={song} index={idx} queueContext={charts} />
           ))}
         </div>
       </section>
 
-      {/* New Release Albums */}
-      <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <Flame className="w-5 h-5" style={{ color: settings.accentColor }} />
-          <h2 className="text-[20px] font-bold tracking-tight">New Releases</h2>
+      {/* New Releases from YouTube Music */}
+      {remoteExplore && remoteExplore.newReleases.length > 0 && (
+        <section>
+          <h2 className="text-xl font-bold tracking-tight mb-4">New Albums &amp; Singles</h2>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+            {remoteExplore.newReleases.slice(0, 12).map((alb) => (
+              <button
+                key={alb.id}
+                type="button"
+                onClick={() => openCard(alb)}
+                className="group text-left"
+              >
+                <div className="aspect-square rounded-2xl overflow-hidden bg-neutral-200 dark:bg-neutral-800 mb-2">
+                  <ArtworkImage
+                    src={alb.artworkUrl}
+                    alt={alb.title}
+                    className="w-full h-full transition-transform duration-300 group-hover:scale-105"
+                  />
+                </div>
+                <p className="text-[14px] font-semibold truncate">{alb.title}</p>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                  {alb.subtitle}
+                </p>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Moods & Genres from YouTube Music */}
+      {remoteExplore && remoteExplore.moods.length > 0 && (
+        <section>
+          <h2 className="text-xl font-bold tracking-tight mb-3">Moods &amp; Genres</h2>
+          <div className="flex flex-wrap gap-2">
+            {remoteExplore.moods.map((mood) => (
+              <button
+                key={mood}
+                type="button"
+                onClick={() => {
+                  setPendingSearchQuery(mood);
+                  setActiveTab('search');
+                }}
+                className="px-3.5 py-2 rounded-xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] text-xs font-semibold hover:border-[var(--convx-accent)] transition"
+              >
+                {mood}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Radio Stations */}
+      <section>
+        <div className="flex items-center gap-2 mb-4">
+          <Radio className="w-5 h-5 text-[var(--convx-accent)]" />
+          <h2 className="text-xl font-bold tracking-tight">Radio Stations</h2>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
-          {albums.map((album) => (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {RADIO_STATIONS.map((station) => (
             <button
-              key={album.id}
-              onClick={() => onOpenAlbum(album)}
-              className="text-left group cursor-pointer"
+              key={station.id}
+              type="button"
+              onClick={() => startStation(station.seedSongIds)}
+              className="group relative overflow-hidden rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-4 text-left hover:border-black/15 dark:hover:border-white/20 transition"
             >
-              <Artwork
-                palette={album.palette}
-                seed={album.artworkSvgSeed}
-                thumbnailUrl={album.thumbnailUrl}
-                title={album.title}
-                className="w-full aspect-square mb-2 shadow-md group-hover:scale-[1.02] transition-transform"
-                rounded="md"
-              />
-              <div className="text-[14px] font-semibold truncate">{album.title}</div>
-              <div className="text-[12px] text-[var(--convx-text-secondary)] truncate">
-                {album.artist} · {album.year}
+              <div className="relative aspect-[4/3] rounded-xl overflow-hidden mb-3">
+                <ArtworkImage
+                  src={station.artworkUrl}
+                  alt={station.title}
+                  className="w-full h-full transition-transform duration-300 group-hover:scale-105"
+                />
+                <div className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-black/70 text-white flex items-center justify-center">
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                </div>
               </div>
+              <p className="text-[15px] font-semibold truncate">{station.title}</p>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 line-clamp-2">
+                {station.subtitle}
+              </p>
             </button>
           ))}
         </div>
       </section>
 
-      {/* Moods & Genres */}
-      <section className="space-y-3">
-        <h2 className="text-[20px] font-bold tracking-tight">Moods & Genres</h2>
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {MOODS_AND_GENRES.map((m, i) => (
+      {/* Featured Local Artists & Collections */}
+      <section>
+        <h2 className="text-xl font-bold tracking-tight mb-4">Featured Artists</h2>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+          {artists.map((artist) => (
             <button
-              key={m.id}
-              onClick={() => {
-                const seed = chartTracks[i % chartTracks.length] ?? allSongs[0];
-                if (seed) void startRadioFromTrack(seed);
-              }}
-              className="p-4 rounded-2xl border border-white/10 text-left hover:scale-[1.01] transition-transform cursor-pointer"
-              style={{
-                background: `linear-gradient(135deg, ${m.bg} 0%, ${m.color}33 100%)`,
-              }}
+              key={artist.id}
+              type="button"
+              onClick={() => setDetailRoute({ type: 'artist', id: artist.id })}
+              className="group text-center"
             >
-              <div className="text-[15px] font-bold text-white">{m.title}</div>
-              <div className="text-[12px] text-white/70 mt-0.5">Up Next Radio Mix</div>
+              <div className="aspect-square rounded-full overflow-hidden bg-neutral-200 dark:bg-neutral-800 mb-2.5 mx-auto">
+                <ArtworkImage
+                  src={artist.artworkUrl}
+                  alt={artist.name}
+                  className="w-full h-full transition-transform duration-300 group-hover:scale-105"
+                />
+              </div>
+              <p className="text-[14px] font-semibold truncate">{artist.name}</p>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                {artist.monthlyListeners}
+              </p>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <h2 className="text-xl font-bold tracking-tight mb-4">Curated Collections</h2>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5">
+          {albums.map((alb) => (
+            <button
+              key={alb.id}
+              type="button"
+              onClick={() => setDetailRoute({ type: 'album', id: alb.id })}
+              className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] hover:border-black/15 dark:hover:border-white/20 text-left transition"
+            >
+              <ArtworkImage src={alb.artworkUrl} alt={alb.genre} className="w-12 h-12 rounded-xl shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate">{alb.genre}</p>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                  {joinByBullet(alb.title, alb.artist)}
+                </p>
+              </div>
             </button>
           ))}
         </div>

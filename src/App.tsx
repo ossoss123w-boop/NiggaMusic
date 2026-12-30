@@ -1,146 +1,98 @@
-import React, { useState } from 'react';
-import { ExpandedPlayer } from './components/ExpandedPlayer';
-import { FloatingNavBar } from './components/FloatingNavBar';
-import { FloatingSideBar } from './components/FloatingSideBar';
-import { OfflineIndicator } from './components/OfflineIndicator';
-import { PlaylistModal } from './components/PlaylistModal';
-import { TopBar } from './components/TopBar';
-import { PlayerProvider, usePlayer } from './context/PlayerContext';
-import { EqualizerScreen } from './screens/EqualizerScreen';
-import { ExploreScreen } from './screens/ExploreScreen';
-import { HistoryStatsScreen } from './screens/HistoryStatsScreen';
+import React from 'react';
+import { MusicProvider, useMusic } from './state/MusicContext';
+import {
+  MiniPlayer,
+  MobileBottomNav,
+  MobileTopBar,
+  Sidebar,
+} from './components/NavigationChrome';
 import { HomeScreen } from './screens/HomeScreen';
+import { ExploreScreen } from './screens/ExploreScreen';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { RadioScreen } from './screens/RadioScreen';
-import { RecognitionScreen } from './screens/RecognitionScreen';
+import { TogetherScreen } from './screens/TogetherScreen';
+import { RecognizeScreen } from './screens/RecognizeScreen';
 import { SearchScreen } from './screens/SearchScreen';
+import { StatsScreen } from './screens/StatsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
-import { Album, Artist, LibrarySubView, Playlist, ScreenRoute, Song } from './types/music';
+import { DetailScreen } from './screens/DetailScreen';
+import { NowPlayingSheet } from './components/NowPlayingSheet';
+import { EqualizerModal } from './components/EqualizerModal';
+import { SongContextSheet } from './components/SongContextSheet';
+import { WrappedModal } from './components/WrappedModal';
+import { OfflineIndicator } from './components/PWAInstallButton';
+import { WallpaperLayer } from './components/WallpaperLayer';
+import { WallpaperDialog } from './components/WallpaperDialog';
 
-const ROUTE_TITLES: Record<ScreenRoute, string> = {
-  home: 'Listen Now',
-  search: 'Search',
-  radio: 'Radio',
-  library: 'Library',
-  explore: 'Explore',
-  equalizer: 'Equalizer',
-  history: 'History',
-  stats: 'Stats',
-  recognition: 'Recognize',
-  settings: 'Settings',
-};
+const AppShell: React.FC = () => {
+  const { activeTab, detailRoute, toastMessage } = useMusic();
 
-const ConvxShell: React.FC = () => {
-  const { settings, playlists } = usePlayer();
-  const [route, setRoute] = useState<ScreenRoute>('home');
-  const [librarySubView, setLibrarySubView] = useState<LibrarySubView>('root');
-  const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
-  const [selectedAlbum, setSelectedAlbum] = useState<Album | null>(null);
-  const [selectedArtist, setSelectedArtist] = useState<Artist | null>(null);
-  const [playlistModalSong, setPlaylistModalSong] = useState<Song | null>(null);
+  const renderMainContent = () => {
+    if (detailRoute) return <DetailScreen />;
 
-  const navigate = (nextRoute: ScreenRoute) => {
-    setRoute(nextRoute);
-    if (nextRoute === 'library') {
-      setLibrarySubView('root');
+    switch (activeTab) {
+      case 'home':
+        return <HomeScreen />;
+      case 'explore':
+        return <ExploreScreen />;
+      case 'library':
+        return <LibraryScreen />;
+      case 'radio':
+        return <RadioScreen />;
+      case 'together':
+        return <TogetherScreen />;
+      case 'recognize':
+        return <RecognizeScreen />;
+      case 'search':
+        return <SearchScreen />;
+      case 'stats':
+        return <StatsScreen />;
+      case 'settings':
+        return <SettingsScreen />;
+      default:
+        return <HomeScreen />;
     }
   };
-
-  const handleOpenPlaylistById = (playlistId: string) => {
-    const found = playlists.find((p) => p.id === playlistId);
-    if (found) {
-      setSelectedPlaylist(found);
-      setLibrarySubView('playlist_detail');
-      setRoute('library');
-    }
-  };
-
-  const handleOpenPlaylist = (pl: Playlist) => {
-    setSelectedPlaylist(pl);
-    setLibrarySubView('playlist_detail');
-    setRoute('library');
-  };
-
-  const handleOpenAlbum = (album: Album) => {
-    setSelectedAlbum(album);
-    setLibrarySubView('album_detail');
-    setRoute('library');
-  };
-
-  const handleOpenArtist = (artist: Artist) => {
-    setSelectedArtist(artist);
-    setLibrarySubView('artist_detail');
-    setRoute('library');
-  };
-
-  const sidebarOffsetClass = settings.sidebarCollapsed ? 'md:pl-[88px]' : 'md:pl-[264px]';
 
   return (
-    <div className="min-h-screen bg-[var(--convx-bg)] text-[var(--convx-text)] transition-colors duration-300">
+    <div className="relative min-h-screen bg-[var(--convx-bg)] text-[var(--convx-text)] flex flex-col md:flex-row">
+      <WallpaperLayer />
+      <Sidebar />
+      <div className="relative z-10 flex-1 min-w-0 flex flex-col">
+        <MobileTopBar />
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-10 pt-6 pb-40 md:pb-28">
+          {renderMainContent()}
+        </main>
+      </div>
+
+      <MiniPlayer />
+      <MobileBottomNav />
+
+      <NowPlayingSheet />
+      <EqualizerModal />
+      <WallpaperDialog />
+      <SongContextSheet />
+      <WrappedModal />
       <OfflineIndicator />
-      <FloatingSideBar
-        currentRoute={route}
-        onNavigate={navigate}
-        onOpenPlaylist={handleOpenPlaylistById}
-      />
 
-      <main className={`min-h-screen transition-all duration-300 ${sidebarOffsetClass}`}>
-        <TopBar title={ROUTE_TITLES[route]} currentRoute={route} onNavigate={navigate} />
-
-        {route === 'home' && (
-          <HomeScreen
-            onNavigate={navigate}
-            onOpenAlbum={handleOpenAlbum}
-            onAddToPlaylist={setPlaylistModalSong}
-          />
-        )}
-        {route === 'search' && (
-          <SearchScreen
-            onOpenAlbum={handleOpenAlbum}
-            onOpenArtist={handleOpenArtist}
-            onAddToPlaylist={setPlaylistModalSong}
-          />
-        )}
-        {route === 'explore' && (
-          <ExploreScreen onOpenAlbum={handleOpenAlbum} onAddToPlaylist={setPlaylistModalSong} />
-        )}
-        {route === 'radio' && <RadioScreen onAddToPlaylist={setPlaylistModalSong} />}
-        {route === 'library' && (
-          <LibraryScreen
-            subView={librarySubView}
-            selectedPlaylist={selectedPlaylist}
-            selectedAlbum={selectedAlbum}
-            selectedArtist={selectedArtist}
-            onChangeSubView={setLibrarySubView}
-            onOpenPlaylist={handleOpenPlaylist}
-            onOpenAlbum={handleOpenAlbum}
-            onOpenArtist={handleOpenArtist}
-            onAddToPlaylist={setPlaylistModalSong}
-          />
-        )}
-        {route === 'equalizer' && <EqualizerScreen />}
-        {route === 'history' && (
-          <HistoryStatsScreen mode="history" onAddToPlaylist={setPlaylistModalSong} />
-        )}
-        {route === 'stats' && (
-          <HistoryStatsScreen mode="stats" onAddToPlaylist={setPlaylistModalSong} />
-        )}
-        {route === 'recognition' && <RecognitionScreen />}
-        {route === 'settings' && <SettingsScreen />}
-      </main>
-
-      <FloatingNavBar currentRoute={route} onNavigate={navigate} />
-      <ExpandedPlayer onAddToPlaylist={setPlaylistModalSong} />
-      <PlaylistModal song={playlistModalSong} onClose={() => setPlaylistModalSong(null)} />
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-5 right-5 z-[80] px-4 py-2.5 rounded-2xl bg-neutral-900/95 dark:bg-white/95 text-white dark:text-black text-xs font-semibold shadow-xl border border-white/10 dark:border-black/10"
+        >
+          {toastMessage}
+        </div>
+      )}
     </div>
   );
 };
 
 export function App() {
   return (
-    <PlayerProvider>
-      <ConvxShell />
-    </PlayerProvider>
+    <MusicProvider>
+      <AppShell />
+    </MusicProvider>
   );
 }
 
