@@ -40,6 +40,7 @@ export const SearchScreen: React.FC = () => {
   const [scope, setScope] = useState<SearchScope>('all');
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [remoteSongs, setRemoteSongs] = useState<Song[]>([]);
   const [remoteAlbums, setRemoteAlbums] = useState<YtmCardItem[]>([]);
   const [remoteArtists, setRemoteArtists] = useState<YtmCardItem[]>([]);
@@ -56,10 +57,11 @@ export const SearchScreen: React.FC = () => {
   const q = query.trim();
   const qLower = q.toLowerCase();
 
-  // Live YouTube Music search suggestions + debounced full search
+  // Live YouTube Music search suggestions + abortable debounced full search
   useEffect(() => {
     if (!q || settings.localOnlyMode) {
       setSuggestions([]);
+      setSearchError(null);
       setRemoteSongs([]);
       setRemoteAlbums([]);
       setRemoteArtists([]);
@@ -67,49 +69,50 @@ export const SearchScreen: React.FC = () => {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    let active = true;
+    setSearchError(null);
+
     const suggestTimer = window.setTimeout(() => {
-      fetchYtmSuggestions(q)
+      fetchYtmSuggestions(q, controller.signal)
         .then((list) => {
-          if (!cancelled) setSuggestions(list);
+          if (active) setSuggestions(list);
         })
         .catch(() => {});
-    }, 180);
+    }, 140);
 
     const searchTimer = window.setTimeout(() => {
       setLoadingRemote(true);
-      searchYtmCatalog(q, scope)
+      searchYtmCatalog(q, scope, controller.signal)
         .then((res) => {
-          if (cancelled) return;
+          if (!active) return;
           const mappedSongs = res.songs.map(ytmTrackToSong);
           registerSongs(mappedSongs);
           setRemoteSongs(mappedSongs);
           setRemoteAlbums(res.albums);
           setRemoteArtists(res.artists);
           setRemotePlaylists(res.playlists);
-          if (q.length >= 3 && mappedSongs.length > 0) {
-            addSearchQuery(q);
-          }
         })
-        .catch(() => {
-          if (!cancelled) {
-            setRemoteSongs([]);
-            setRemoteAlbums([]);
-            setRemoteArtists([]);
-            setRemotePlaylists([]);
-          }
+        .catch((err) => {
+          if (!active || controller.signal.aborted) return;
+          setSearchError(err instanceof Error ? err.message : 'Error buscando en el catálogo');
+          setRemoteSongs([]);
+          setRemoteAlbums([]);
+          setRemoteArtists([]);
+          setRemotePlaylists([]);
         })
         .finally(() => {
-          if (!cancelled) setLoadingRemote(false);
+          if (active) setLoadingRemote(false);
         });
-    }, 320);
+    }, 240);
 
     return () => {
-      cancelled = true;
+      active = false;
+      controller.abort();
       window.clearTimeout(suggestTimer);
       window.clearTimeout(searchTimer);
     };
-  }, [q, scope, settings.localOnlyMode, registerSongs, addSearchQuery]);
+  }, [q, scope, settings.localOnlyMode, registerSongs]);
 
   // Local matches (imported files + local playlists/albums)
   const localMatchedSongs = useMemo(
@@ -176,6 +179,7 @@ export const SearchScreen: React.FC = () => {
   };
 
   const openRemoteCard = (card: YtmCardItem) => {
+    if (q) addSearchQuery(q);
     if (card.type === 'song' || card.videoId) {
       const s = ytmCardToSong(card);
       playSong(s);
@@ -326,7 +330,14 @@ export const SearchScreen: React.FC = () => {
             </div>
           )}
 
+          {!loadingRemote && searchError && (
+            <div className="rounded-2xl bg-[var(--convx-card)] border border-red-500/25 p-6 text-center space-y-2">
+              <p className="text-sm text-red-400">{searchError}</p>
+            </div>
+          )}
+
           {!loadingRemote &&
+            !searchError &&
             combinedSongs.length === 0 &&
             remoteAlbums.length === 0 &&
             localMatchedAlbums.length === 0 &&
@@ -335,7 +346,7 @@ export const SearchScreen: React.FC = () => {
             remotePlaylists.length === 0 &&
             localMatchedPlaylists.length === 0 && (
               <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-8 text-center">
-                <p className="text-sm text-neutral-500">No results found for &ldquo;{query}&rdquo;</p>
+                <p className="text-sm text-neutral-500">No results found for &ldquo;{q}&rdquo;</p>
               </div>
             )}
 

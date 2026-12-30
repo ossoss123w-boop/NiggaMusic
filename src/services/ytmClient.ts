@@ -120,24 +120,94 @@ export async function fetchYtmExplore(): Promise<YtmExploreResponse> {
   return parseJsonOrThrow<YtmExploreResponse>(res, 'Failed to load YouTube Music explore');
 }
 
+const CLIENT_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
+const clientSearchCache = new Map<string, { data: YtmSearchResponse; at: number }>();
+const clientSuggestCache = new Map<string, { data: string[]; at: number }>();
+
+function combineSignals(external?: AbortSignal, timeoutMs = 11000): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Tiempo de espera agotado')), timeoutMs);
+  const onAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
 export async function searchYtmCatalog(
   query: string,
   scope: 'all' | 'songs' | 'albums' | 'artists' | 'playlists' = 'all',
+  externalSignal?: AbortSignal,
 ): Promise<YtmSearchResponse> {
-  const params = new URLSearchParams({ q: query, scope });
-  const res = await fetch(apiUrl(`/api/ytm/search?${params.toString()}`));
-  return parseJsonOrThrow<YtmSearchResponse>(res, 'YouTube Music search failed');
+  const normalized = query.trim();
+  if (!normalized) return { songs: [], albums: [], artists: [], playlists: [] };
+
+  const cacheKey = `${scope}::${normalized.toLowerCase()}`;
+  const cached = clientSearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < CLIENT_SEARCH_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const params = new URLSearchParams({ q: normalized, scope });
+  const { signal, cleanup } = combineSignals(externalSignal, 11000);
+  try {
+    const res = await fetch(apiUrl(`/api/ytm/search?${params.toString()}`), { signal });
+    const data = await parseJsonOrThrow<YtmSearchResponse>(res, 'YouTube Music search failed');
+    if (data.songs.length > 0 || data.albums.length > 0 || data.artists.length > 0 || data.playlists.length > 0) {
+      clientSearchCache.set(cacheKey, { data, at: Date.now() });
+      if (clientSearchCache.size > 60) {
+        const firstKey = clientSearchCache.keys().next().value;
+        if (firstKey) clientSearchCache.delete(firstKey);
+      }
+    }
+    return data;
+  } finally {
+    cleanup();
+  }
 }
 
-export async function fetchYtmSuggestions(query: string): Promise<string[]> {
-  if (!query.trim()) return [];
-  const params = new URLSearchParams({ q: query });
-  const res = await fetch(apiUrl(`/api/ytm/suggest?${params.toString()}`));
-  if (!res.ok) return [];
-  const ct = res.headers.get('content-type') || '';
-  if (!ct.includes('application/json')) return [];
-  const data = (await res.json()) as { suggestions?: string[] };
-  return data.suggestions || [];
+export async function fetchYtmSuggestions(query: string, externalSignal?: AbortSignal): Promise<string[]> {
+  const normalized = query.trim();
+  if (!normalized) return [];
+
+  const cacheKey = normalized.toLowerCase();
+  const cached = clientSuggestCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < CLIENT_SEARCH_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const params = new URLSearchParams({ q: normalized });
+  const { signal, cleanup } = combineSignals(externalSignal, 5000);
+  try {
+    const res = await fetch(apiUrl(`/api/ytm/suggest?${params.toString()}`), { signal });
+    if (!res.ok) return [];
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return [];
+    const data = (await res.json()) as { suggestions?: string[] };
+    const list = data.suggestions || [];
+    if (list.length > 0) {
+      clientSuggestCache.set(cacheKey, { data: list, at: Date.now() });
+      if (clientSuggestCache.size > 60) {
+        const firstKey = clientSuggestCache.keys().next().value;
+        if (firstKey) clientSuggestCache.delete(firstKey);
+      }
+    }
+    return list;
+  } catch {
+    return [];
+  } finally {
+    cleanup();
+  }
 }
 
 export async function fetchYtmAlbum(id: string): Promise<{

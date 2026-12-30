@@ -730,7 +730,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
       lastTasteSigRef.current = tasteProfile.signature;
-      const queries = buildTasteDiscoveryQueries(tasteProfile);
+      const queries = buildTasteDiscoveryQueries(tasteProfile).slice(0, 2);
       if (queries.length === 0) return;
 
       setPersonalizedLoading(true);
@@ -762,13 +762,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   useEffect(() => {
-    if (settings.localOnlyMode) return;
-    const delay = lastTasteSigRef.current ? 850 : 150;
+    if (settings.localOnlyMode || activeTab === 'search') return;
+    const delay = lastTasteSigRef.current ? 1100 : 350;
     const timer = window.setTimeout(() => {
       refreshPersonalizedFeed(false);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [tasteProfile.signature, settings.localOnlyMode, refreshPersonalizedFeed]);
+  }, [tasteProfile.signature, settings.localOnlyMode, activeTab, refreshPersonalizedFeed]);
 
   const personalizedSongs = useMemo(() => {
     const remoteQuickPicks = (remoteHome?.quickPicks || []).map(ytmTrackToSong);
