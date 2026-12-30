@@ -11,6 +11,7 @@ import {
   ytmCardToSong,
   ytmTrackToSong,
 } from '../services/ytmClient';
+import { LANGUAGE_LABELS, rankTracksByTaste } from '../utils/tasteAlgorithm';
 
 const MOOD_OPTIONS: MoodFilter[] = ['All', 'Energize', 'Relax', 'Focus', 'Workout', 'Commute'];
 
@@ -35,13 +36,17 @@ export const HomeScreen: React.FC = () => {
     remoteLoading,
     refreshRemoteFeeds,
     registerSongs,
+    tasteProfile,
+    personalizedSongs,
+    personalizedLoading,
+    refreshPersonalizedFeed,
   } = useMusic();
 
   const [mood, setMood] = useState<MoodFilter>('All');
   const [moodSongs, setMoodSongs] = useState<Song[] | null>(null);
   const [moodLoading, setMoodLoading] = useState(false);
 
-  // Fetch mood-matched YouTube Music tracks when user picks a mood pill
+  // Fetch mood-matched YouTube Music tracks tailored to user's dominant language & genre
   useEffect(() => {
     if (mood === 'All' || settings.localOnlyMode) {
       setMoodSongs(null);
@@ -49,12 +54,27 @@ export const HomeScreen: React.FC = () => {
     }
     let cancelled = false;
     setMoodLoading(true);
-    searchYtmCatalog(MOOD_QUERIES[mood], 'songs')
+    const langHint =
+      tasteProfile.isStrictSingleLanguage && tasteProfile.primaryLanguage
+        ? ` ${LANGUAGE_LABELS[tasteProfile.primaryLanguage]}`
+        : '';
+    const genreHint = tasteProfile.topGenres[0]
+      ? ` ${tasteProfile.topGenres[0].label.split(' & ')[0]}`
+      : '';
+    const tailoredQuery = `${MOOD_QUERIES[mood]}${genreHint}${langHint}`.trim();
+
+    searchYtmCatalog(tailoredQuery, 'songs')
       .then((res) => {
         if (cancelled) return;
         const mapped = res.songs.map(ytmTrackToSong);
         registerSongs(mapped);
-        setMoodSongs(mapped);
+        setMoodSongs(
+          rankTracksByTaste(mapped, tasteProfile, {
+            limit: 16,
+            maxPerArtist: 3,
+            strictLanguageFilter: tasteProfile.isStrictSingleLanguage,
+          }),
+        );
       })
       .catch(() => {
         if (!cancelled) setMoodSongs(null);
@@ -65,7 +85,7 @@ export const HomeScreen: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [mood, settings.localOnlyMode, registerSongs]);
+  }, [mood, settings.localOnlyMode, registerSongs, tasteProfile]);
 
   const ytmQuickPicks = useMemo(
     () => (remoteHome?.quickPicks || []).map(ytmTrackToSong),
@@ -75,16 +95,21 @@ export const HomeScreen: React.FC = () => {
   const visibleSongs = useMemo(() => {
     if (settings.localOnlyMode) {
       const localBase = songs.filter((s) => s.isLocal);
-      return mood === 'All' ? localBase : localBase.filter((s) => s.moods.includes(mood));
+      const filtered = mood === 'All' ? localBase : localBase.filter((s) => s.moods.includes(mood));
+      return rankTracksByTaste(filtered, tasteProfile, { limit: 20, strictLanguageFilter: false });
     }
     if (mood !== 'All' && moodSongs && moodSongs.length > 0) {
       return moodSongs;
     }
-    if (ytmQuickPicks.length > 0) {
-      return ytmQuickPicks;
+    if (personalizedSongs.length > 0) {
+      return personalizedSongs;
     }
-    return mood === 'All' ? songs : songs.filter((s) => s.moods.includes(mood));
-  }, [songs, ytmQuickPicks, mood, moodSongs, settings.localOnlyMode]);
+    if (ytmQuickPicks.length > 0) {
+      return rankTracksByTaste(ytmQuickPicks, tasteProfile, { limit: 20 });
+    }
+    const base = mood === 'All' ? songs : songs.filter((s) => s.moods.includes(mood));
+    return rankTracksByTaste(base, tasteProfile, { limit: 20 });
+  }, [songs, ytmQuickPicks, personalizedSongs, mood, moodSongs, settings.localOnlyMode, tasteProfile]);
 
   const openRemoteCard = (card: YtmCardItem) => {
     if (card.type === 'song' || card.videoId) {
@@ -196,12 +221,17 @@ export const HomeScreen: React.FC = () => {
             <div className="flex items-baseline justify-between mb-4">
               <div className="flex items-center gap-2">
                 <h2 className="text-xl sm:text-[22px] font-bold tracking-tight">
-                  {mood === 'All' ? 'Top Picks for You' : `${mood} Mix`}
+                  {mood === 'All' ? 'Para ti · Top Picks' : `${mood} Mix`}
                 </h2>
-                {moodLoading && <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />}
+                {(moodLoading || personalizedLoading) && (
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />
+                )}
               </div>
-              <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                {visibleSongs.length} tracks
+              <span className="text-xs text-neutral-500 dark:text-neutral-400 truncate max-w-[55%]">
+                {joinByBullet(
+                  tasteProfile.hasPersonalSignals ? tasteProfile.summaryBadge : 'Tu selección',
+                  `${visibleSongs.length} canciones`,
+                )}
               </span>
             </div>
             {visibleSongs.length === 0 ? (
@@ -242,17 +272,27 @@ export const HomeScreen: React.FC = () => {
           </section>
         );
 
-      case 'quick_picks':
+      case 'quick_picks': {
+        const keepListeningPool =
+          visibleSongs.length > 8 ? visibleSongs.slice(5, 13) : visibleSongs.slice(0, 8);
         return (
           <section key="quick_picks">
-            <h2 className="text-xl sm:text-[22px] font-bold tracking-tight mb-3">Keep Listening</h2>
+            <div className="flex items-baseline justify-between mb-3">
+              <h2 className="text-xl sm:text-[22px] font-bold tracking-tight">Keep Listening</h2>
+              {tasteProfile.hasPersonalSignals && (
+                <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {tasteProfile.languageModeLabel}
+                </span>
+              )}
+            </div>
             <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-2 sm:p-3 grid grid-cols-1 md:grid-cols-2 gap-x-4">
-              {visibleSongs.slice(0, 8).map((song) => (
+              {keepListeningPool.map((song) => (
                 <SongRow key={song.id} song={song} queueContext={visibleSongs} />
               ))}
             </div>
           </section>
         );
+      }
 
       case 'new_releases':
         if (settings.localOnlyMode) return null;
@@ -383,16 +423,25 @@ export const HomeScreen: React.FC = () => {
             {!settings.localOnlyMode && (
               <button
                 type="button"
-                onClick={refreshRemoteFeeds}
+                onClick={() => {
+                  refreshRemoteFeeds();
+                  refreshPersonalizedFeed(true);
+                }}
                 aria-label="Refresh YouTube Music feed"
                 className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-neutral-500"
               >
-                <RefreshCw className={`w-4 h-4 ${remoteLoading ? 'animate-spin text-[var(--convx-accent)]' : ''}`} />
+                <RefreshCw
+                  className={`w-4 h-4 ${
+                    remoteLoading || personalizedLoading ? 'animate-spin text-[var(--convx-accent)]' : ''
+                  }`}
+                />
               </button>
             )}
           </div>
           <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-            YouTube Music catalog with background-proof dual-deck Auto-DJ playback
+            {tasteProfile.hasPersonalSignals
+              ? `Algoritmo NGAF activo · ${tasteProfile.summaryBadge}`
+              : 'YouTube Music catalog with background-proof dual-deck Auto-DJ playback'}
           </p>
         </div>
 

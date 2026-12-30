@@ -12,6 +12,7 @@ import {
   ytmTrackToSong,
 } from '../services/ytmClient';
 import { Song } from '../types/music';
+import { buildTasteDiscoveryQueries } from '../utils/tasteAlgorithm';
 
 type SearchScope = 'all' | 'songs' | 'albums' | 'artists' | 'playlists';
 
@@ -30,7 +31,10 @@ export const SearchScreen: React.FC = () => {
     registerSongs,
     playSong,
     settings,
+    tasteProfile,
   } = useMusic();
+
+  const tasteSuggestions = useMemo(() => buildTasteDiscoveryQueries(tasteProfile), [tasteProfile]);
 
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
@@ -83,6 +87,9 @@ export const SearchScreen: React.FC = () => {
           setRemoteAlbums(res.albums);
           setRemoteArtists(res.artists);
           setRemotePlaylists(res.playlists);
+          if (q.length >= 3 && mappedSongs.length > 0) {
+            addSearchQuery(q);
+          }
         })
         .catch(() => {
           if (!cancelled) {
@@ -102,7 +109,7 @@ export const SearchScreen: React.FC = () => {
       window.clearTimeout(suggestTimer);
       window.clearTimeout(searchTimer);
     };
-  }, [q, scope, settings.localOnlyMode, registerSongs]);
+  }, [q, scope, settings.localOnlyMode, registerSongs, addSearchQuery]);
 
   // Local matches (imported files + local playlists/albums)
   const localMatchedSongs = useMemo(
@@ -287,6 +294,26 @@ export const SearchScreen: React.FC = () => {
                   <span className="truncate">{item}</span>
                 </button>
               ))}
+            </div>
+          )}
+
+          {tasteSuggestions.length > 0 && (
+            <div className="pt-2 space-y-2.5">
+              <h3 className="text-sm font-bold text-neutral-500 dark:text-neutral-400">
+                Sugerencias para tu gusto ({tasteProfile.summaryBadge})
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                {tasteSuggestions.map((sug) => (
+                  <button
+                    key={sug}
+                    type="button"
+                    onClick={() => setQuery(sug)}
+                    className="px-3.5 py-2 rounded-xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] text-xs font-semibold hover:border-[var(--convx-accent)] transition"
+                  >
+                    {sug}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
         </section>

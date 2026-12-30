@@ -38,10 +38,18 @@ import {
   fetchYtmHome,
   fetchYtmUpNext,
   prepareUpcomingTracks,
+  searchYtmCatalog,
   YtmExploreResponse,
   YtmHomeResponse,
   ytmTrackToSong,
 } from '../services/ytmClient';
+import {
+  buildTasteDiscoveryQueries,
+  buildUserTasteProfile,
+  rankTracksByTaste,
+  scoreTrackForTaste,
+  UserTasteProfile,
+} from '../utils/tasteAlgorithm';
 import {
   clearAllOfflineTracks,
   HydratedOfflineTrack,
@@ -210,6 +218,12 @@ interface MusicContextValue {
   setPendingSearchQuery: (q: string) => void;
   registerSongs: (items: Song[]) => void;
 
+  // Personalized Taste Algorithm
+  tasteProfile: UserTasteProfile;
+  personalizedSongs: Song[];
+  personalizedLoading: boolean;
+  refreshPersonalizedFeed: (force?: boolean) => void;
+
   // Playback controls
   playSong: (song: Song, queueContext?: Song[]) => void;
   togglePlayPause: () => void;
@@ -335,6 +349,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [remoteExplore, setRemoteExplore] = useState<YtmExploreResponse | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [pendingSearchQuery, setPendingSearchQuery] = useState('');
+  const [personalizedRawSongs, setPersonalizedRawSongs] = useState<Song[]>([]);
+  const [personalizedLoading, setPersonalizedLoading] = useState(false);
 
   const registerSongs = useCallback((items: Song[]) => {
     if (items.length === 0) return;
@@ -523,6 +539,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     queueIndexRef.current = queueIndex;
   }, [queueIndex]);
+  const activeListenRef = useRef<{ eventId: string; songId: string; maxSec: number } | null>(null);
   const nextTrackRef = useRef<(fromAutoEnd?: boolean) => void>(() => {});
   const prevTrackRef = useRef<() => void>(() => {});
   const togglePlayRef = useRef<(forcePlay?: boolean) => void>(() => {});
@@ -544,6 +561,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       {
         onTimeUpdate: (sec, realDurationSec) => {
           setCurrentTimeSec(sec);
+          if (activeListenRef.current && sec > activeListenRef.current.maxSec) {
+            activeListenRef.current.maxSec = sec;
+          }
           if (realDurationSec && Number.isFinite(realDurationSec) && realDurationSec > 5) {
             const activeIdx = queueIndexRef.current;
             setQueue((prev) =>
@@ -636,21 +656,138 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     channelRef.current?.postMessage({ type, payload });
   }, []);
 
+  const flushActiveListenSeconds = useCallback(() => {
+    const active = activeListenRef.current;
+    if (!active || active.maxSec < 1) return;
+    const rounded = Math.round(active.maxSec);
+    setLibrary((prev) => ({
+      ...prev,
+      listenHistory: prev.listenHistory.map((ev) =>
+        ev.id === active.eventId ? { ...ev, listenedSec: Math.max(ev.listenedSec, rounded) } : ev,
+      ),
+    }));
+  }, []);
+
   const recordListen = useCallback((song: Song) => {
+    const prevActive = activeListenRef.current;
+    const prevRounded = prevActive && prevActive.maxSec >= 1 ? Math.round(prevActive.maxSec) : 0;
+    const eventId = `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    activeListenRef.current = { eventId, songId: song.id, maxSec: 0 };
+
     setLibrary((prev) => {
+      const updatedHistory =
+        prevActive && prevRounded > 0
+          ? prev.listenHistory.map((ev) =>
+              ev.id === prevActive.eventId
+                ? { ...ev, listenedSec: Math.max(ev.listenedSec, prevRounded) }
+                : ev,
+            )
+          : prev.listenHistory;
+
       const nextRemote = song.videoId
-        ? [song, ...(prev.savedRemoteSongs || []).filter((s) => s.id !== song.id)].slice(0, 120)
+        ? [song, ...(prev.savedRemoteSongs || []).filter((s) => s.id !== song.id)].slice(0, 160)
         : prev.savedRemoteSongs || [];
       return {
         ...prev,
         savedRemoteSongs: nextRemote,
         listenHistory: [
-          { id: `ev-${Date.now()}`, songId: song.id, playedAt: Date.now(), listenedSec: Math.min(song.durationSec, 185) },
-          ...prev.listenHistory,
-        ].slice(0, 100),
+          { id: eventId, songId: song.id, playedAt: Date.now(), listenedSec: 0 },
+          ...updatedHistory,
+        ].slice(0, 120),
       };
     });
   }, []);
+
+  const tasteProfile = useMemo(
+    () =>
+      buildUserTasteProfile({
+        songs,
+        artists: INITIAL_ARTISTS,
+        playlists: library.playlists,
+        likedSongIds: library.likedSongIds,
+        subscribedArtistIds: library.subscribedArtistIds,
+        searchHistory: library.searchHistory,
+        listenHistory: library.listenHistory,
+      }),
+    [
+      songs,
+      library.playlists,
+      library.likedSongIds,
+      library.subscribedArtistIds,
+      library.searchHistory,
+      library.listenHistory,
+    ],
+  );
+
+  const lastTasteSigRef = useRef<string>('');
+  const refreshPersonalizedFeed = useCallback(
+    (force = false) => {
+      if (settings.localOnlyMode || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setPersonalizedLoading(false);
+        return;
+      }
+      if (!force && lastTasteSigRef.current === tasteProfile.signature) {
+        return;
+      }
+      lastTasteSigRef.current = tasteProfile.signature;
+      const queries = buildTasteDiscoveryQueries(tasteProfile);
+      if (queries.length === 0) return;
+
+      setPersonalizedLoading(true);
+      Promise.all(queries.map((q) => searchYtmCatalog(q, 'songs').catch(() => null)))
+        .then((responses) => {
+          const collected: Song[] = [];
+          const seen = new Set<string>();
+          for (const res of responses) {
+            if (!res?.songs) continue;
+            for (const track of res.songs) {
+              const s = ytmTrackToSong(track);
+              if (!seen.has(s.id)) {
+                seen.add(s.id);
+                collected.push(s);
+              }
+            }
+          }
+          if (collected.length > 0) {
+            registerSongs(collected);
+            setPersonalizedRawSongs((prev) => {
+              const merged = [...collected, ...prev.filter((p) => !seen.has(p.id))];
+              return merged.slice(0, 80);
+            });
+          }
+        })
+        .finally(() => setPersonalizedLoading(false));
+    },
+    [settings.localOnlyMode, tasteProfile, registerSongs],
+  );
+
+  useEffect(() => {
+    if (settings.localOnlyMode) return;
+    const delay = lastTasteSigRef.current ? 850 : 150;
+    const timer = window.setTimeout(() => {
+      refreshPersonalizedFeed(false);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [tasteProfile.signature, settings.localOnlyMode, refreshPersonalizedFeed]);
+
+  const personalizedSongs = useMemo(() => {
+    const remoteQuickPicks = (remoteHome?.quickPicks || []).map(ytmTrackToSong);
+    const remoteTrending = (remoteExplore?.trending || []).map(ytmTrackToSong);
+    const candidateBase = settings.localOnlyMode
+      ? songs.filter((s) => s.isLocal)
+      : [...personalizedRawSongs, ...remoteQuickPicks, ...remoteTrending, ...songs];
+
+    const pool =
+      tasteProfile.hasPersonalSignals && !settings.localOnlyMode
+        ? candidateBase.filter((s) => !s.id.startsWith('song-') || candidateBase.length < 10)
+        : candidateBase;
+
+    return rankTracksByTaste(pool.length > 0 ? pool : candidateBase, tasteProfile, {
+      limit: 24,
+      maxPerArtist: 3,
+      strictLanguageFilter: true,
+    });
+  }, [personalizedRawSongs, remoteHome, remoteExplore, songs, settings.localOnlyMode, tasteProfile]);
 
   // Fetch synced lyrics automatically for the active track
   useEffect(() => {
@@ -745,9 +882,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (cancelled || upNext.length === 0) return;
         const converted = upNext.map(ytmTrackToSong);
         registerSongs(converted);
+        const tasteOrdered = rankTracksByTaste(converted, tasteProfile, {
+          limit: converted.length,
+          maxPerArtist: 3,
+          strictLanguageFilter: tasteProfile.isStrictSingleLanguage,
+        });
         setQueue((curr) => {
           const existingIds = new Set(curr.map((c) => c.id));
-          const additions = converted.filter((c) => !existingIds.has(c.id));
+          const additions = tasteOrdered.filter((c) => !existingIds.has(c.id));
           return additions.length > 0 ? [...curr, ...additions] : curr;
         });
       })
@@ -756,7 +898,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       cancelled = true;
     };
-  }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs]);
+  }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs, tasteProfile]);
 
   // Compute & aggressively preload the next track into RAM Blob + server cache
   useEffect(() => {
@@ -900,10 +1042,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             if (upNext.length === 0) return;
             const converted = upNext.map(ytmTrackToSong);
             registerSongs(converted);
+            const ranked = rankTracksByTaste(converted, tasteProfile, {
+              limit: converted.length,
+              maxPerArtist: 3,
+              strictLanguageFilter: tasteProfile.isStrictSingleLanguage,
+            });
             setQueue((curr) => {
               if (curr[0]?.id !== effective.id) return curr;
               const existingIds = new Set(curr.map((c) => c.id));
-              return [...curr, ...converted.filter((c) => !existingIds.has(c.id))];
+              return [...curr, ...ranked.filter((c) => !existingIds.has(c.id))];
             });
           })
           .catch(() => {});
@@ -913,7 +1060,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         broadcastRoomEvent('PLAY_SONG', { roomCode: room.roomCode, songId: effective.id, by: room.username });
       }
     },
-    [songs, resolveEffectiveSong, registerSongs, settings.autoplaySimilar, startSongInternal, room, broadcastRoomEvent, showToast],
+    [songs, resolveEffectiveSong, registerSongs, settings.autoplaySimilar, startSongInternal, room, broadcastRoomEvent, showToast, tasteProfile],
   );
 
   const nextTrack = useCallback(
@@ -933,9 +1080,16 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       let nextIdx = plannedNextIdx;
       if (nextIdx < 0) {
         if (settings.autoplaySimilar) {
-          const unseen = songs.filter((s) => !queue.some((q) => q.id === s.id) && isPlayableNow(s));
-          if (unseen.length > 0) {
-            const added = unseen[0];
+          const unseen = [...personalizedSongs, ...songs].filter(
+            (s) => !queue.some((q) => q.id === s.id) && isPlayableNow(s),
+          );
+          const smartPicks = rankTracksByTaste(unseen, tasteProfile, {
+            limit: 4,
+            maxPerArtist: 2,
+            strictLanguageFilter: true,
+          });
+          if (smartPicks.length > 0) {
+            const added = smartPicks[0];
             setQueue((prev) => [...prev, added]);
             nextIdx = queue.length;
           } else {
@@ -983,6 +1137,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       settings.autoDjEnabled,
       settings.crossfadeDurationSec,
       songs,
+      personalizedSongs,
+      tasteProfile,
       offlineMap,
       startSongInternal,
     ],
@@ -1017,6 +1173,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
       if (!wantPlay) {
+        flushActiveListenSeconds();
         engineRef.current?.pause();
         setIsPlaying(false);
       } else if (currentTimeSec === 0) {
@@ -1029,7 +1186,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         broadcastRoomEvent('TOGGLE_PLAY', { roomCode: room.roomCode, isPlaying: wantPlay, by: room.username });
       }
     },
-    [currentSong, songs, playSong, isPlaying, currentTimeSec, startSongInternal, room, broadcastRoomEvent],
+    [currentSong, songs, playSong, isPlaying, currentTimeSec, startSongInternal, flushActiveListenSeconds, room, broadcastRoomEvent],
   );
 
   useEffect(() => {
@@ -1137,7 +1294,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const converted = upNext.map(ytmTrackToSong);
             if (converted.length > 0) {
               registerSongs(converted);
-              setQueue([song, ...converted]);
+              const ranked = rankTracksByTaste(converted, tasteProfile, {
+                limit: converted.length,
+                maxPerArtist: 3,
+                strictLanguageFilter: tasteProfile.isStrictSingleLanguage,
+              });
+              setQueue([song, ...ranked]);
             }
           })
           .catch(() => {});
@@ -1148,14 +1310,20 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const similar = songs
         .filter((s) => s.id !== song.id)
         .sort((a, b) => {
-          const scoreA = (a.genre === song.genre ? 2 : 0) + Math.max(0, 1 - Math.abs(a.beatGrid.bpm - song.beatGrid.bpm) / 40);
-          const scoreB = (b.genre === song.genre ? 2 : 0) + Math.max(0, 1 - Math.abs(b.beatGrid.bpm - song.beatGrid.bpm) / 40);
+          const scoreA =
+            (a.genre === song.genre ? 20 : 0) +
+            Math.max(0, 10 - Math.abs(a.beatGrid.bpm - song.beatGrid.bpm) / 4) +
+            scoreTrackForTaste(a, tasteProfile) * 0.4;
+          const scoreB =
+            (b.genre === song.genre ? 20 : 0) +
+            Math.max(0, 10 - Math.abs(b.beatGrid.bpm - song.beatGrid.bpm) / 4) +
+            scoreTrackForTaste(b, tasteProfile) * 0.4;
           return scoreB - scoreA;
         });
       playSong(song, [song, ...similar]);
       showToast(`Started radio from "${song.title}"`);
     },
-    [songs, registerSongs, playSong, showToast],
+    [songs, registerSongs, playSong, showToast, tasteProfile],
   );
 
   const getSpectrumData = useCallback((target: Uint8Array<ArrayBuffer>) => {
@@ -1819,6 +1987,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         pendingSearchQuery,
         setPendingSearchQuery,
         registerSongs,
+        tasteProfile,
+        personalizedSongs,
+        personalizedLoading,
+        refreshPersonalizedFeed,
         playSong,
         togglePlayPause: () => togglePlayPause(),
         nextTrack,

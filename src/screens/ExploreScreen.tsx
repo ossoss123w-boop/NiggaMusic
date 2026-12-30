@@ -1,23 +1,29 @@
 import React, { useMemo } from 'react';
-import { Loader2, Play, Radio, TrendingUp } from 'lucide-react';
+import { Loader2, Play, Radio, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
 import { useMusic } from '../state/MusicContext';
 import { RADIO_STATIONS } from '../data/catalog';
 import { ArtworkImage } from '../components/ArtworkImage';
 import { SongRow } from '../components/SongRow';
 import { YtmCardItem, ytmCardToSong, ytmTrackToSong } from '../services/ytmClient';
 import { joinByBullet } from '../utils/format';
+import { buildTasteDiscoveryQueries, LANGUAGE_LABELS } from '../utils/tasteAlgorithm';
 
 export const ExploreScreen: React.FC = () => {
   const {
     songs,
     artists,
     albums,
+    settings,
     playSong,
     setDetailRoute,
     remoteExplore,
     remoteLoading,
     setActiveTab,
     setPendingSearchQuery,
+    tasteProfile,
+    personalizedSongs,
+    personalizedLoading,
+    refreshPersonalizedFeed,
   } = useMusic();
 
   const charts = useMemo(() => {
@@ -26,6 +32,29 @@ export const ExploreScreen: React.FC = () => {
     }
     return [...songs].sort((a, b) => (b.playCount ?? 0) - (a.playCount ?? 0));
   }, [remoteExplore, songs]);
+
+  const prioritizedMoods = useMemo(() => {
+    const tasteQueries = buildTasteDiscoveryQueries(tasteProfile);
+    const tasteTags = [
+      ...tasteQueries,
+      ...tasteProfile.topGenres.map((g) => g.label.split(' & ')[0]),
+      ...tasteProfile.dominantLanguages.map((l) => LANGUAGE_LABELS[l]),
+    ];
+    const baseMoods = remoteExplore?.moods || [];
+    const seen = new Set<string>();
+    const combined: string[] = [];
+
+    for (const tag of [...tasteTags, ...baseMoods]) {
+      const clean = tag.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        combined.push(clean);
+      }
+    }
+    return combined.slice(0, 24);
+  }, [remoteExplore?.moods, tasteProfile]);
 
   const startStation = (seedSongIds: string[]) => {
     const stationQueue = seedSongIds
@@ -53,12 +82,58 @@ export const ExploreScreen: React.FC = () => {
       <div>
         <div className="flex items-center gap-2.5">
           <h1 className="text-3xl sm:text-[34px] font-extrabold tracking-tight">Explore</h1>
-          {remoteLoading && <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />}
+          {(remoteLoading || personalizedLoading) && (
+            <Loader2 className="w-4 h-4 animate-spin text-[var(--convx-accent)]" />
+          )}
         </div>
         <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-          Live YouTube Music global charts, new releases, moods, and radio stations
+          {tasteProfile.hasPersonalSignals
+            ? `Descubrimiento personalizado (${tasteProfile.summaryBadge}) y tendencias globales`
+            : 'Live YouTube Music global charts, new releases, moods, and radio stations'}
         </p>
       </div>
+
+      {/* Personalized Taste Discovery */}
+      {!settings.localOnlyMode && personalizedSongs.length > 0 && (
+        <section>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-5 h-5 text-[var(--convx-accent)] shrink-0" />
+              <div className="min-w-0">
+                <h2 className="text-xl font-bold tracking-tight">Para ti en Explorar</h2>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                  {joinByBullet(
+                    tasteProfile.summaryBadge,
+                    tasteProfile.topArtists[0] ? `Como ${tasteProfile.topArtists[0].name}` : undefined,
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => refreshPersonalizedFeed(true)}
+                aria-label="Actualizar recomendaciones"
+                className="p-2 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-neutral-500"
+              >
+                <RefreshCw className={`w-4 h-4 ${personalizedLoading ? 'animate-spin text-[var(--convx-accent)]' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => personalizedSongs[0] && playSong(personalizedSongs[0], personalizedSongs)}
+                className="text-xs font-semibold text-[var(--convx-accent)] hover:underline"
+              >
+                Reproducir Mix
+              </button>
+            </div>
+          </div>
+          <div className="rounded-2xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-2 sm:p-3 grid grid-cols-1 md:grid-cols-2 gap-x-4">
+            {personalizedSongs.slice(0, 8).map((song) => (
+              <SongRow key={`explore-taste-${song.id}`} song={song} queueContext={personalizedSongs} />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Live Trending Global Charts */}
       <section>
@@ -111,12 +186,12 @@ export const ExploreScreen: React.FC = () => {
         </section>
       )}
 
-      {/* Moods & Genres from YouTube Music */}
-      {remoteExplore && remoteExplore.moods.length > 0 && (
+      {/* Moods & Genres from YouTube Music + Taste Shortcuts */}
+      {prioritizedMoods.length > 0 && (
         <section>
           <h2 className="text-xl font-bold tracking-tight mb-3">Moods &amp; Genres</h2>
           <div className="flex flex-wrap gap-2">
-            {remoteExplore.moods.map((mood) => (
+            {prioritizedMoods.map((mood) => (
               <button
                 key={mood}
                 type="button"

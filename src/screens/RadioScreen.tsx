@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Disc3, Loader2, Play, Radio, Sparkles } from 'lucide-react';
 import { useMusic } from '../state/MusicContext';
 import { RADIO_STATIONS } from '../data/catalog';
@@ -7,9 +7,18 @@ import { planDjMix } from '../utils/djPlanner';
 import { joinByBullet } from '../utils/format';
 import { searchYtmCatalog, ytmTrackToSong } from '../services/ytmClient';
 import { Song } from '../types/music';
+import { buildTasteDiscoveryQueries, rankTracksByTaste } from '../utils/tasteAlgorithm';
 
 export const RadioScreen: React.FC = () => {
-  const { songs, playSong, createPlaylist, registerSongs, showToast } = useMusic();
+  const {
+    songs,
+    playSong,
+    createPlaylist,
+    registerSongs,
+    showToast,
+    tasteProfile,
+    personalizedSongs,
+  } = useMusic();
 
   const [vibe, setVibe] = useState('');
   const [concertMode, setConcertMode] = useState(true);
@@ -17,9 +26,11 @@ export const RadioScreen: React.FC = () => {
   const [building, setBuilding] = useState(false);
   const [generatedSet, setGeneratedSet] = useState<Song[]>([]);
 
-  const handleGenerateSet = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = vibe.trim();
+  const quickTasteVibes = useMemo(() => buildTasteDiscoveryQueries(tasteProfile), [tasteProfile]);
+
+  const buildSetFromQuery = async (customQuery?: string) => {
+    const q = (customQuery ?? vibe).trim();
+    if (customQuery) setVibe(customQuery);
     const qLower = q.toLowerCase();
 
     let pool: Song[] = [];
@@ -28,7 +39,11 @@ export const RadioScreen: React.FC = () => {
       try {
         const res = await searchYtmCatalog(q, 'songs');
         if (res.songs.length > 0) {
-          pool = res.songs.map(ytmTrackToSong);
+          pool = rankTracksByTaste(res.songs.map(ytmTrackToSong), tasteProfile, {
+            limit: 16,
+            maxPerArtist: 3,
+            strictLanguageFilter: tasteProfile.isStrictSingleLanguage,
+          });
           registerSongs(pool);
         }
       } catch {
@@ -47,7 +62,9 @@ export const RadioScreen: React.FC = () => {
               s.artist.toLowerCase().includes(qLower) ||
               s.moods.some((m) => m.toLowerCase().includes(qLower)),
           )
-        : [...songs];
+        : personalizedSongs.length > 0
+          ? [...personalizedSongs]
+          : [...songs];
     }
 
     if (pool.length === 0) pool = [...songs];
@@ -78,6 +95,20 @@ export const RadioScreen: React.FC = () => {
     showToast('DJ Set built from YouTube Music & beat-grid analysis');
   };
 
+  const handleGenerateSet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await buildSetFromQuery();
+  };
+
+  const playPersonalizedMix = () => {
+    const pool = personalizedSongs.length > 0 ? personalizedSongs : songs;
+    if (pool.length === 0) return;
+    const sorted = [...pool].sort((a, b) => a.beatGrid.bpm - b.beatGrid.bpm);
+    setGeneratedSet(sorted.slice(0, Math.max(targetCount, 8)));
+    playSong(sorted[0], sorted);
+    showToast(`Reproduciendo Mix Personalizado · ${tasteProfile.summaryBadge}`);
+  };
+
   return (
     <div className="space-y-8">
       <div>
@@ -86,6 +117,30 @@ export const RadioScreen: React.FC = () => {
           Continuous stations and YouTube Music Auto-DJ set builder
         </p>
       </div>
+
+      {/* Personalized Algorithm Radio */}
+      <section className="rounded-3xl bg-gradient-to-r from-[#231018] via-[#1a141d] to-[#131822] text-white border border-white/10 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--convx-accent)] mb-1">
+            <Sparkles className="w-4 h-4" />
+            Radio Inteligente NGAF
+          </div>
+          <h2 className="text-xl font-bold tracking-tight truncate">
+            Tu Mix: {tasteProfile.summaryBadge}
+          </h2>
+          <p className="text-xs sm:text-sm text-white/75 mt-1">
+            Se adapta automáticamente a tus géneros, artistas e idiomas ({tasteProfile.languageModeLabel}).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={playPersonalizedMix}
+          className="h-11 px-5 rounded-xl bg-[var(--convx-accent)] text-white text-sm font-semibold flex items-center justify-center gap-2 shrink-0 hover:brightness-110 transition"
+        >
+          <Play className="w-4 h-4 fill-current" />
+          Iniciar Mix
+        </button>
+      </section>
 
       {/* DJ Set Builder */}
       <section className="rounded-3xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] p-5 sm:p-6 space-y-5">
@@ -106,7 +161,7 @@ export const RadioScreen: React.FC = () => {
               type="text"
               value={vibe}
               onChange={(e) => setVibe(e.target.value)}
-              placeholder="e.g. Reggaeton, Daft Punk, Synthwave, Techno…"
+              placeholder={quickTasteVibes[0] || 'e.g. Rap español, Rock, Arabic rap…'}
               className="w-full h-10 px-3.5 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--convx-accent)]"
             />
           </div>
@@ -148,6 +203,22 @@ export const RadioScreen: React.FC = () => {
             </button>
           </div>
         </form>
+
+        {quickTasteVibes.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-neutral-500">Para ti:</span>
+            {quickTasteVibes.map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => void buildSetFromQuery(q)}
+                className="px-3 py-1.5 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-xs font-medium hover:text-[var(--convx-accent)] transition"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        )}
 
         {generatedSet.length > 0 && (
           <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.08] space-y-3">
