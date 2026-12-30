@@ -288,8 +288,13 @@ function hasValidArtistMatch(candidateCombined: string, targetArtist: string): {
   }
 
   let bestScore = tokenContainment(candidateCombined, primary);
+  const compactCandidate = normalizeText(candidateCombined).replace(/\s+/g, '');
   for (const p of parts) {
     bestScore = Math.max(bestScore, tokenContainment(candidateCombined, p));
+    const compactPart = normalizeText(p).replace(/\s+/g, '');
+    if (compactPart.length >= 5 && compactCandidate.includes(compactPart)) {
+      bestScore = Math.max(bestScore, 0.92);
+    }
   }
   return { matched: bestScore >= 0.5, score: bestScore };
 }
@@ -2279,7 +2284,7 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
   if (sawLoginBlock && !hasAuthHints) {
     ytConsecutiveLoginBlocks += 1;
     if (ytConsecutiveLoginBlocks >= 1) {
-      ytDirectBlockedUntil = Date.now() + 5 * 60 * 1000;
+      ytDirectBlockedUntil = Date.now() + 30 * 60 * 1000;
       ytPlayerClientPromise = null;
       return null;
     }
@@ -2621,7 +2626,7 @@ async function trySoundCloud(
   durationSec: number,
   key: string,
 ): Promise<CachedAudioMeta | null> {
-  const clientId = await getSoundCloudClientId();
+  let clientId = await getSoundCloudClientId();
   if (!clientId) return null;
 
   const cleanArtist = splitArtists(artist)[0] || artist.trim();
@@ -2639,7 +2644,8 @@ async function trySoundCloud(
         { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
       );
       if (r.status === 401 || r.status === 403) {
-        await getSoundCloudClientId(true);
+        const refreshed = await getSoundCloudClientId(true);
+        if (refreshed) clientId = refreshed;
         continue;
       }
       if (!r.ok) continue;
@@ -2692,17 +2698,26 @@ async function trySoundCloud(
       if (tContain < 0.68) return null;
 
       const artistCheck = hasValidArtistMatch(combined, artist);
-      if (!artistCheck.matched) return null;
+      const strictTitleOverlap = tokenOverlap(candTitle, cleanTitle);
+      const isOfficialLabelExactMatch =
+        !artistCheck.matched &&
+        tContain >= 0.95 &&
+        strictTitleOverlap >= 0.8 &&
+        referenceDurationSec > 0 &&
+        Math.abs(dur - referenceDurationSec) <= 3;
+
+      if (!artistCheck.matched && !isOfficialLabelExactMatch) return null;
 
       const titleOverlap = tokenOverlap(candTitle, `${cleanArtist} ${cleanTitle}`);
-      if (titleOverlap < 0.3 && tokenOverlap(candTitle, cleanTitle) < 0.45) return null;
+      if (titleOverlap < 0.3 && strictTitleOverlap < 0.45) return null;
 
       if (referenceDurationSec > 0) {
         const maxAllowedDiff = Math.max(12, Math.round(referenceDurationSec * 0.08));
         if (Math.abs(dur - referenceDurationSec) > maxAllowedDiff) return null;
       }
 
-      let score = tContain * 3.0 + artistCheck.score * 2.5 + tokenOverlap(candTitle, cleanTitle) * 1.4;
+      const effectiveArtistScore = artistCheck.matched ? artistCheck.score : 0.65;
+      let score = tContain * 3.0 + effectiveArtistScore * 2.5 + strictTitleOverlap * 1.4;
       if (referenceDurationSec > 0) {
         const diff = Math.abs(dur - referenceDurationSec);
         score += Math.max(0, 2.5 - diff * 0.2);
@@ -2735,7 +2750,7 @@ async function trySoundCloud(
     .filter((x): x is NonNullable<typeof x> => Boolean(x))
     .sort((a, b) => b.score - a.score);
 
-  for (const cand of scored.slice(0, 3)) {
+  for (const cand of scored.slice(0, 6)) {
     const authParam = cand.track.track_authorization
       ? `&track_authorization=${encodeURIComponent(cand.track.track_authorization)}`
       : '';
@@ -3098,33 +3113,42 @@ export async function resolveTrackAudio(params: {
   const work = (async (): Promise<CachedAudioMeta | null> => {
     try {
       const targetVid = await resolveYouTubeVideoId(params);
-      let res = isValidVideoId(targetVid) ? await tryYoutubeDirect(targetVid, key) : null;
-      if (!res && params.title && params.artist) {
-        const [scRes, jioRes, audRes] = await Promise.all([
-          trySoundCloud(params.title, params.artist, params.durationSec, `${key}_sc`).catch(() => null),
-          tryJioSaavn(params.title, params.artist, params.durationSec, `${key}_jio`).catch(() => null),
-          tryAudius(params.title, params.artist, params.durationSec, `${key}_aud`).catch(() => null),
-        ]);
-        const winner = jioRes || scRes || audRes;
-        if (winner) {
-          // Promote winner under canonical cache key and clean up secondary files
-          for (const extra of [jioRes, scRes, audRes]) {
-            if (extra && extra !== winner && extra.filePath !== winner.filePath) {
-              memoryCacheIndex.delete(extra.key);
-              void fsp.unlink(extra.filePath).catch(() => {});
-            }
+      const hasMeta = Boolean(params.title && params.artist);
+      const [ytRes, scRes, jioRes, audRes] = await Promise.all([
+        isValidVideoId(targetVid)
+          ? tryYoutubeDirect(targetVid, hasMeta ? `${key}_yt` : key).catch(() => null)
+          : Promise.resolve(null),
+        hasMeta
+          ? trySoundCloud(params.title, params.artist, params.durationSec, `${key}_sc`).catch(() => null)
+          : Promise.resolve(null),
+        hasMeta
+          ? tryJioSaavn(params.title, params.artist, params.durationSec, `${key}_jio`).catch(() => null)
+          : Promise.resolve(null),
+        hasMeta
+          ? tryAudius(params.title, params.artist, params.durationSec, `${key}_aud`).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      let res: CachedAudioMeta | null = null;
+      const winner = ytRes || jioRes || scRes || audRes;
+      if (winner) {
+        // Promote winner under canonical cache key and clean up secondary files
+        for (const extra of [ytRes, jioRes, scRes, audRes]) {
+          if (extra && extra !== winner && extra.filePath !== winner.filePath) {
+            memoryCacheIndex.delete(extra.key);
+            void fsp.unlink(extra.filePath).catch(() => {});
           }
-          const ext = path.extname(winner.filePath) || '.m4a';
-          const canonicalPath = path.join(CACHE_DIR, `${key}${ext}`);
-          if (winner.filePath !== canonicalPath) {
-            await fsp.rename(winner.filePath, canonicalPath).catch(() => {});
-            memoryCacheIndex.delete(winner.key);
-            winner.key = key;
-            winner.filePath = fs.existsSync(canonicalPath) ? canonicalPath : winner.filePath;
-            memoryCacheIndex.set(key, winner);
-          }
-          res = winner;
         }
+        const ext = path.extname(winner.filePath) || '.m4a';
+        const canonicalPath = path.join(CACHE_DIR, `${key}${ext}`);
+        if (winner.filePath !== canonicalPath) {
+          await fsp.rename(winner.filePath, canonicalPath).catch(() => {});
+          memoryCacheIndex.delete(winner.key);
+          winner.key = key;
+          winner.filePath = fs.existsSync(canonicalPath) ? canonicalPath : winner.filePath;
+          memoryCacheIndex.set(key, winner);
+        }
+        res = winner;
       }
       if (!res) {
         failedAudioCache.set(key, Date.now());

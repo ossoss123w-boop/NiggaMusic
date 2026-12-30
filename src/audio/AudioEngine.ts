@@ -32,6 +32,13 @@ interface ResolvedTrackEntry {
   resolvedAt: number;
 }
 
+interface PreloadedBlobEntry {
+  blobUrl: string;
+  streamUrl: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
 interface YTPlayerOptions {
   host?: string;
   width?: string | number;
@@ -76,6 +83,9 @@ const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 15000;
 const STREAM_LOAD_TIMEOUT_MS = 20000;
 const YT_STALL_TIMEOUT_MS = 6500;
+const MAX_BLOB_CACHE_ENTRIES = 3;
+const MAX_BLOB_CACHE_BYTES = 36 * 1024 * 1024;
+const MAX_BLOB_PREFETCH_AHEAD = 2;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
 
@@ -84,6 +94,13 @@ function detectIosDevice(): boolean {
   const ua = navigator.userAgent || '';
   if (/iPhone|iPad|iPod/i.test(ua)) return true;
   return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+}
+
+function detectMobileDevice(): boolean {
+  if (detectIosDevice()) return true;
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua);
 }
 
 function clamp01(val: number): number {
@@ -264,16 +281,21 @@ export class ConvxAudioEngine {
   private ytRecoveryInFlight = false;
   private ytHasStartedCurrentVideo = false;
 
-  // Queue & resolution cache (next 3 songs pre-resolved before `ended`)
+  // Queue & resolution cache (next upcoming songs pre-resolved & blob-buffered before `ended`)
   private upcomingSongs: Song[] = [];
   private resolvedCache = new Map<string, ResolvedTrackEntry>();
   private inFlightResolves = new Map<string, Promise<ResolvedTrackEntry>>();
+  private preloadedBlobCache = new Map<string, PreloadedBlobEntry>();
+  private inFlightBlobPrefetches = new Map<string, Promise<void>>();
+  private pendingRevokeBlobUrls = new Set<string>();
+  private blobPrefetchQueueRunning = false;
   private resolveAbortControllers = new Set<AbortController>();
   private brandedArtCache = new Map<string, string>();
   private brandBadgeImgPromise: Promise<HTMLImageElement | null> | null = null;
 
   // Playback state & guards
   private readonly isIosDevice = detectIosDevice();
+  private readonly isMobileDevice = detectMobileDevice();
   private activePipeline: ActivePipeline = 'hw';
   private playToken = 0;
   private handledEndedToken = -1;
@@ -281,6 +303,7 @@ export class ConvxAudioEngine {
   private isAdvancing = false;
   private isUserPausing = false;
   private isInternalAudioTransition = false;
+  private internalTransitionUntilMs = 0;
   private lastPositionSyncAt = 0;
   private streamLoadTimer: number | null = null;
   private pendingSeekHandler: (() => void) | null = null;
@@ -328,15 +351,23 @@ export class ConvxAudioEngine {
     this.onError = callbacks?.onError;
     this.mediaActions = callbacks?.mediaActions;
 
-    // Create ONE single persistent <audio> element for the entire app
-    this.audioEl = new Audio();
+    // Create ONE single persistent DOM-attached <audio> element for the entire app
+    // Attaching to document.body prevents Android Chrome & iOS Safari from aggressively suspending detached Audio()
+    this.audioEl = typeof document !== 'undefined' ? document.createElement('audio') : new Audio();
     this.audioEl.preload = 'auto';
-    if (!this.isIosDevice) {
+    this.audioEl.controls = false;
+    if (!this.isMobileDevice) {
       this.audioEl.crossOrigin = 'anonymous';
     }
     this.audioEl.setAttribute('playsinline', '');
     this.audioEl.setAttribute('webkit-playsinline', '');
     this.audioEl.setAttribute('x-webkit-airplay', 'allow');
+    this.audioEl.setAttribute('aria-hidden', 'true');
+    this.audioEl.style.cssText =
+      'position:fixed;left:-9999px;top:0;width:0;height:0;opacity:0;pointer-events:none;';
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(this.audioEl);
+    }
 
     this.attachSingleAudioListeners();
     this.ensureAudioSessionPlayback();
@@ -363,7 +394,7 @@ export class ConvxAudioEngine {
   }
 
   private shouldUseDirectBypass(): boolean {
-    if (this.isIosDevice || this.dsp.backgroundSafeAudio || this.dsp.bitPerfect) return true;
+    if (this.isMobileDevice || this.dsp.backgroundSafeAudio || this.dsp.bitPerfect) return true;
     return !this.dsp.eqEnabled && !this.dsp.spatialEnabled;
   }
 
@@ -381,6 +412,21 @@ export class ConvxAudioEngine {
             : undefined;
         this.onTimeUpdate?.(this.positionSec, dur);
         this.syncMediaPositionState(dur ?? this.currentSong.durationSec);
+
+        // Seamless pre-end handoff ONLY when the next candidate already has a local/pre-buffered Blob URL in RAM,
+        // avoiding iOS AVPlayer tearing down the audio session at EOF.
+        if (
+          this.isPlaying &&
+          !this.isUserPausing &&
+          !this.isAdvancing &&
+          this.handledEndedToken !== this.playToken &&
+          dur !== undefined &&
+          dur > 15 &&
+          this.positionSec >= dur - 0.18 &&
+          this.hasInstantPrebufferedNextSong()
+        ) {
+          this.handleAudioEnded();
+        }
       },
       { signal },
     );
@@ -444,6 +490,7 @@ export class ConvxAudioEngine {
       'play',
       () => {
         if (this.keepAliveActive || this.activePipeline === 'yt' || !this.currentSong) return;
+        this.internalTransitionUntilMs = 0;
         this.isPlaying = true;
         this.isUserPausing = false;
         const dur =
@@ -463,6 +510,7 @@ export class ConvxAudioEngine {
       () => {
         if (
           this.isInternalAudioTransition ||
+          Date.now() < this.internalTransitionUntilMs ||
           this.keepAliveActive ||
           this.activePipeline === 'yt' ||
           !this.currentSong ||
@@ -495,6 +543,7 @@ export class ConvxAudioEngine {
       'playing',
       () => {
         if (this.keepAliveActive || this.activePipeline === 'yt') return;
+        this.internalTransitionUntilMs = 0;
         this.clearStreamLoadTimer();
         this.setBuffering(false);
         this.ensureAudioSessionPlayback();
@@ -628,8 +677,13 @@ export class ConvxAudioEngine {
     if (this.fallbackAttemptedToken === token || this.activePipeline === 'yt') return;
     this.fallbackAttemptedToken = token;
 
-    // Never start YouTube IFrame when hidden/locked (iOS blocks IFrame in background)
+    // Never start YouTube IFrame when hidden/locked (mobile OS blocks IFrame in background).
+    // Instead advance synchronously on the single <audio> element while keeping background session alive.
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (this.upcomingSongs.length > 0 && this.handledEndedToken !== this.playToken) {
+        this.handleAudioEnded();
+        return;
+      }
       this.advancePastFailedTrack(song);
       return;
     }
@@ -851,9 +905,10 @@ export class ConvxAudioEngine {
     }
 
     const badgeImg = await badgeImgPromise;
+    const sizePx = 256;
     const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
+    canvas.width = sizePx;
+    canvas.height = sizePx;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
 
@@ -861,40 +916,40 @@ export class ConvxAudioEngine {
     if (coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
       const sw = coverImg.naturalWidth;
       const sh = coverImg.naturalHeight;
-      const scale = Math.max(512 / sw, 512 / sh);
+      const scale = Math.max(sizePx / sw, sizePx / sh);
       const dw = sw * scale;
       const dh = sh * scale;
-      ctx.drawImage(coverImg, (512 - dw) / 2, (512 - dh) / 2, dw, dh);
+      ctx.drawImage(coverImg, (sizePx - dw) / 2, (sizePx - dh) / 2, dw, dh);
     } else {
-      const grad = ctx.createLinearGradient(0, 0, 512, 512);
+      const grad = ctx.createLinearGradient(0, 0, sizePx, sizePx);
       grad.addColorStop(0, '#18181f');
       grad.addColorStop(0.55, '#111116');
       grad.addColorStop(1, '#2b0b13');
       ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, 512, 512);
+      ctx.fillRect(0, 0, sizePx, sizePx);
       if (badgeImg) {
-        ctx.drawImage(badgeImg, 96, 96, 320, 320);
+        ctx.drawImage(badgeImg, 48, 48, 160, 160);
       }
     }
 
     // 2. Subtle bottom-right contrast vignette so the app icon stands out clearly
-    const shadowGrad = ctx.createRadialGradient(440, 440, 20, 440, 440, 175);
+    const shadowGrad = ctx.createRadialGradient(220, 220, 10, 220, 220, 88);
     shadowGrad.addColorStop(0, 'rgba(0,0,0,0.72)');
     shadowGrad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = shadowGrad;
-    ctx.fillRect(256, 256, 256, 256);
+    ctx.fillRect(128, 128, 128, 128);
 
     // 3. Draw official app brand corner badge (NGAF logo)
     if (badgeImg && (coverImg || !song.artworkUrl)) {
-      const size = 104;
-      const x = 512 - size - 22;
-      const y = 512 - size - 22;
-      const r = 24;
+      const size = 54;
+      const x = sizePx - size - 11;
+      const y = sizePx - size - 11;
+      const r = 12;
 
       ctx.save();
       ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
-      ctx.shadowBlur = 18;
-      ctx.shadowOffsetY = 5;
+      ctx.shadowBlur = 9;
+      ctx.shadowOffsetY = 2.5;
       ctx.beginPath();
       ctx.moveTo(x + r, y);
       ctx.arcTo(x + size, y, x + size, y + size, r);
@@ -915,7 +970,7 @@ export class ConvxAudioEngine {
       ctx.arcTo(x, y, x + size, y, r);
       ctx.closePath();
       ctx.clip();
-      ctx.drawImage(badgeImg, x + 6, y + 6, size - 12, size - 12);
+      ctx.drawImage(badgeImg, x + 3, y + 3, size - 6, size - 6);
       ctx.restore();
 
       ctx.beginPath();
@@ -925,13 +980,13 @@ export class ConvxAudioEngine {
       ctx.arcTo(x, y + size, x, y, r);
       ctx.arcTo(x, y, x + size, y, r);
       ctx.closePath();
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = 'rgba(250, 45, 72, 0.9)';
       ctx.stroke();
     }
 
     try {
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
       this.brandedArtCache.set(cacheKey, dataUrl);
       if (this.brandedArtCache.size > 50) {
         const oldest = this.brandedArtCache.keys().next().value;
@@ -960,11 +1015,11 @@ export class ConvxAudioEngine {
       artHref = '/pwa-512x512.png';
     }
 
-    let brandIconHref = '/pwa-512x512.png';
+    let brandIconHref = '/pwa-192x192.png';
     try {
-      brandIconHref = new URL('/pwa-512x512.png', window.location.origin).href;
+      brandIconHref = new URL('/pwa-192x192.png', window.location.origin).href;
     } catch {
-      brandIconHref = '/pwa-512x512.png';
+      brandIconHref = '/pwa-192x192.png';
     }
 
     const lowerArt = artHref.split('?')[0].toLowerCase();
@@ -977,18 +1032,18 @@ export class ConvxAudioEngine {
           : undefined;
 
     const initialArtwork: MediaImage[] = cachedBranded
-      ? [{ src: cachedBranded, sizes: '512x512', type: 'image/jpeg' }]
+      ? [{ src: cachedBranded, sizes: '256x256', type: 'image/jpeg' }]
       : [
           ...(mimeType
             ? [
                 { src: artHref, sizes: '192x192', type: mimeType },
-                { src: artHref, sizes: '512x512', type: mimeType },
+                { src: artHref, sizes: '256x256', type: mimeType },
               ]
             : [
                 { src: artHref, sizes: '192x192' },
-                { src: artHref, sizes: '512x512' },
+                { src: artHref, sizes: '256x256' },
               ]),
-          { src: brandIconHref, sizes: '512x512', type: 'image/png' },
+          { src: brandIconHref, sizes: '192x192', type: 'image/png' },
         ];
 
     try {
@@ -1011,7 +1066,7 @@ export class ConvxAudioEngine {
             title: song.title,
             artist: song.artist,
             album: albumLabel,
-            artwork: [{ src: brandedDataUrl, sizes: '512x512', type: 'image/jpeg' }],
+            artwork: [{ src: brandedDataUrl, sizes: '256x256', type: 'image/jpeg' }],
           });
           this.syncMediaPositionState(song.durationSec, true);
         } catch {
@@ -1345,23 +1400,178 @@ export class ConvxAudioEngine {
     return work;
   }
 
+  private isBlobUrlCurrentlyActive(blobUrl: string): boolean {
+    if (!blobUrl) return false;
+    return this.audioEl.getAttribute('data-convx-url') === blobUrl || this.audioEl.src === blobUrl;
+  }
+
+  private scheduleSafeBlobRevoke(blobUrl: string): void {
+    if (!blobUrl || !blobUrl.startsWith('blob:')) return;
+    if (this.isBlobUrlCurrentlyActive(blobUrl)) {
+      this.pendingRevokeBlobUrls.add(blobUrl);
+      return;
+    }
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // ignore
+    }
+  }
+
+  private flushPendingBlobRevokes(): void {
+    if (this.pendingRevokeBlobUrls.size === 0) return;
+    for (const url of [...this.pendingRevokeBlobUrls]) {
+      if (!this.isBlobUrlCurrentlyActive(url)) {
+        this.pendingRevokeBlobUrls.delete(url);
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private evictBlobCacheIfNeeded(): void {
+    let totalBytes = 0;
+    for (const item of this.preloadedBlobCache.values()) {
+      totalBytes += item.sizeBytes;
+    }
+    for (const [k, entry] of [...this.preloadedBlobCache.entries()]) {
+      if (this.preloadedBlobCache.size <= MAX_BLOB_CACHE_ENTRIES && totalBytes <= MAX_BLOB_CACHE_BYTES) {
+        break;
+      }
+      if (this.isBlobUrlCurrentlyActive(entry.blobUrl)) continue;
+      this.preloadedBlobCache.delete(k);
+      totalBytes -= entry.sizeBytes;
+      this.scheduleSafeBlobRevoke(entry.blobUrl);
+    }
+  }
+
+  private getPreferredPlayableUrl(song: Song, resolvedStreamUrl?: string | null): string | null {
+    if (song.localObjectUrl) return song.localObjectUrl;
+    if (song.streamUrl) return song.streamUrl;
+    const preloaded = this.preloadedBlobCache.get(getTrackCacheKey(song));
+    if (preloaded) return preloaded.blobUrl;
+    return resolvedStreamUrl || buildSongStreamUrl(song);
+  }
+
+  private hasInstantPrebufferedNextSong(): boolean {
+    for (const s of this.upcomingSongs) {
+      const entry = this.getFreshResolved(s);
+      if (entry && (entry.status === 'failed' || entry.status === 'yt-fallback')) continue;
+      if (s.localObjectUrl || s.streamUrl || this.preloadedBlobCache.has(getTrackCacheKey(s))) {
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private async prefetchAudioBlob(song: Song, streamUrl: string): Promise<void> {
+    if (typeof fetch === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') return;
+    if (song.localObjectUrl || song.streamUrl) return;
+    const key = getTrackCacheKey(song);
+    if (this.preloadedBlobCache.has(key)) return;
+    const inflight = this.inFlightBlobPrefetches.get(key);
+    if (inflight) return inflight;
+
+    const ctrl = new AbortController();
+    this.resolveAbortControllers.add(ctrl);
+    const timer = window.setTimeout(() => ctrl.abort(), 16000);
+
+    const job = (async () => {
+      try {
+        const res = await fetch(streamUrl, { signal: ctrl.signal });
+        if (!res.ok) return;
+        const headerMime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const rawBlob = await res.blob();
+        if (rawBlob.size < 8192 || rawBlob.size > 24 * 1024 * 1024) return;
+        const mimeType = headerMime.startsWith('audio/')
+          ? headerMime
+          : rawBlob.type && rawBlob.type.startsWith('audio/')
+            ? rawBlob.type
+            : 'audio/mp4';
+        const typedBlob = rawBlob.type === mimeType ? rawBlob : new Blob([rawBlob], { type: mimeType });
+        const blobUrl = URL.createObjectURL(typedBlob);
+
+        this.preloadedBlobCache.set(key, {
+          blobUrl,
+          streamUrl,
+          sizeBytes: typedBlob.size,
+          createdAt: Date.now(),
+        });
+        this.evictBlobCacheIfNeeded();
+      } catch {
+        // ignore prefetch errors (streaming fallback still works)
+      } finally {
+        window.clearTimeout(timer);
+        this.resolveAbortControllers.delete(ctrl);
+        this.inFlightBlobPrefetches.delete(key);
+      }
+    })();
+
+    this.inFlightBlobPrefetches.set(key, job);
+    return job;
+  }
+
+  private triggerUpcomingBlobPrefetches(): void {
+    if (this.blobPrefetchQueueRunning) return;
+    this.blobPrefetchQueueRunning = true;
+
+    void (async () => {
+      try {
+        let readyHandled = 0;
+        for (const candidate of this.upcomingSongs.slice(0, 6)) {
+          if (readyHandled >= MAX_BLOB_PREFETCH_AHEAD) break;
+          if (candidate.localObjectUrl || candidate.streamUrl) {
+            readyHandled++;
+            continue;
+          }
+          const key = getTrackCacheKey(candidate);
+          if (this.preloadedBlobCache.has(key)) {
+            readyHandled++;
+            continue;
+          }
+          const resolved = await this.resolveTrackInBackground(candidate);
+          if (resolved.status === 'ready' && resolved.streamUrl) {
+            readyHandled++;
+            await this.prefetchAudioBlob(candidate, resolved.streamUrl);
+          }
+        }
+      } finally {
+        this.blobPrefetchQueueRunning = false;
+      }
+    })();
+  }
+
   /**
-   * Preloads the next tracks in queue via `/api/resolve?id=...` while current song plays,
-   * so `ended` can switch `audio.src` synchronously without awaiting `fetch()`.
+   * Preloads the next tracks in queue via `/api/resolve?id=...` and downloads audio bytes into
+   * memory Blob URLs for the next 2 ready songs so background/locked transitions require zero HTTP latency.
    */
+  public preloadQueue(upcoming: Song[]): void {
+    const queueList = upcoming.filter((s): s is Song => Boolean(s)).slice(0, 8);
+    this.upcomingSongs = queueList;
+
+    for (const candidate of queueList.slice(0, 4)) {
+      if (!candidate.localObjectUrl && !candidate.streamUrl) {
+        void this.resolveTrackInBackground(candidate).then((entry) => {
+          if (entry.status === 'ready' && entry.streamUrl) {
+            this.triggerUpcomingBlobPrefetches();
+          }
+        });
+      }
+    }
+    this.triggerUpcomingBlobPrefetches();
+  }
+
   public preloadNext(
     nextSong: Song | null,
     secondNextSong: Song | null = null,
     thirdNextSong: Song | null = null,
   ): void {
     const queueList = [nextSong, secondNextSong, thirdNextSong].filter((s): s is Song => Boolean(s));
-    this.upcomingSongs = queueList;
-
-    for (const candidate of queueList) {
-      if (!candidate.localObjectUrl && !candidate.streamUrl) {
-        void this.resolveTrackInBackground(candidate);
-      }
-    }
+    this.preloadQueue(queueList);
   }
 
   public setCrossfadeLookaheadSec(_sec: number): void {
@@ -1442,14 +1652,17 @@ export class ConvxAudioEngine {
 
     this.clearPendingSeekHandler();
     if (this.audioEl.getAttribute('data-convx-url') !== streamUrl) {
-      this.setBuffering(true);
+      this.setBuffering(!streamUrl.startsWith('blob:'));
       this.isInternalAudioTransition = true;
+      this.internalTransitionUntilMs = Date.now() + 350;
       try {
         this.audioEl.setAttribute('data-convx-url', streamUrl);
         this.audioEl.src = streamUrl;
+        this.audioEl.load();
       } finally {
         this.isInternalAudioTransition = false;
       }
+      this.flushPendingBlobRevokes();
       if (startAtSec > 0) {
         const targetSec = Math.max(0, startAtSec);
         const applySeek = () => {
@@ -1489,7 +1702,17 @@ export class ConvxAudioEngine {
     }
 
     void this.audioEl.play().catch((err: unknown) => {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      const errName = (err as { name?: string })?.name;
+      if (errName === 'AbortError') return;
+      if (errName === 'NotAllowedError') {
+        this.setBuffering(false);
+        this.isPlaying = false;
+        if (this.currentSong) {
+          this.updateMediaSessionMetadata(this.currentSong, false);
+        }
+        this.onPlayStateChange?.(false);
+        return;
+      }
       if (token === this.playToken && this.isPlaying && this.fallbackAttemptedToken !== token) {
         this.markTrackFailed(song);
         this.handleStreamFailure(song, token);
@@ -1823,7 +2046,8 @@ export class ConvxAudioEngine {
     if (fallbackStreamUrl) {
       const cached = this.getFreshResolved(song);
       if (cached && cached.status === 'ready' && cached.streamUrl) {
-        this.playUrlOnSingleAudio(song, cached.streamUrl, startAtSec, crossfadeSec, token);
+        const preferredUrl = this.getPreferredPlayableUrl(song, cached.streamUrl) || cached.streamUrl;
+        this.playUrlOnSingleAudio(song, preferredUrl, startAtSec, crossfadeSec, token);
       } else if (cached && (cached.status === 'failed' || cached.status === 'yt-fallback')) {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
           this.advancePastFailedTrack(song);
@@ -1835,11 +2059,11 @@ export class ConvxAudioEngine {
         const ytVid = cached.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
         await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
       } else {
-        // Synchronously start streaming via /api/stream inside the user-gesture call stack
-        // (preserving iOS Safari/PWA playback unlock & background continuity) while
-        // /api/resolve warms the cache in parallel (server deduplicates in-flight work).
+        // Synchronously start streaming (using pre-buffered RAM Blob if already downloaded, or /api/stream)
+        // inside the user-gesture call stack while /api/resolve warms the cache in parallel.
         void this.resolveTrackInBackground(song);
-        this.playUrlOnSingleAudio(song, fallbackStreamUrl, startAtSec, crossfadeSec, token);
+        const preferredUrl = this.getPreferredPlayableUrl(song, fallbackStreamUrl) || fallbackStreamUrl;
+        this.playUrlOnSingleAudio(song, preferredUrl, startAtSec, crossfadeSec, token);
       }
     } else {
       if (!this.keepAliveActive && !this.audioEl.paused) {
@@ -1862,6 +2086,7 @@ export class ConvxAudioEngine {
 
   public async pause(): Promise<void> {
     this.isUserPausing = true;
+    this.internalTransitionUntilMs = 0;
     this.isPlaying = false;
     this.clearTrackTimers();
     if (!this.audioEl.paused) {
@@ -1878,6 +2103,7 @@ export class ConvxAudioEngine {
   public async stop(): Promise<void> {
     ++this.playToken;
     this.isUserPausing = true;
+    this.internalTransitionUntilMs = 0;
     this.isPlaying = false;
     this.clearTrackTimers();
     this.stopClock();
@@ -1892,6 +2118,7 @@ export class ConvxAudioEngine {
     } finally {
       this.isInternalAudioTransition = false;
     }
+    this.flushPendingBlobRevokes();
 
     this.positionSec = 0;
     this.stepIndex = 0;
@@ -2035,7 +2262,27 @@ export class ConvxAudioEngine {
     this.stopKeepAliveOnSingleAudio();
     this.audioEl.pause();
     this.audioEl.removeAttribute('data-convx-url');
-    this.audioEl.src = '';
+    this.audioEl.removeAttribute('src');
+    this.audioEl.load();
+    this.audioEl.remove();
+
+    for (const entry of this.preloadedBlobCache.values()) {
+      try {
+        URL.revokeObjectURL(entry.blobUrl);
+      } catch {
+        // ignore
+      }
+    }
+    this.preloadedBlobCache.clear();
+    for (const u of this.pendingRevokeBlobUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingRevokeBlobUrls.clear();
+    this.inFlightBlobPrefetches.clear();
 
     if (this.ytKeepAliveUrl) {
       URL.revokeObjectURL(this.ytKeepAliveUrl);
@@ -2108,11 +2355,10 @@ export class ConvxAudioEngine {
         if (entry && (entry.status === 'failed' || entry.status === 'yt-fallback')) {
           continue;
         }
-        const url =
-          s.localObjectUrl ||
-          s.streamUrl ||
-          (entry?.status === 'ready' ? entry.streamUrl : null) ||
-          buildSongStreamUrl(s, entry?.resolvedVideoId);
+        const url = this.getPreferredPlayableUrl(
+          s,
+          entry?.status === 'ready' ? entry.streamUrl : buildSongStreamUrl(s, entry?.resolvedVideoId),
+        );
         if (url) {
           chosenIdx = i;
           candidate = s;
@@ -2145,12 +2391,15 @@ export class ConvxAudioEngine {
         this.audioEl.currentTime = 0;
       } else {
         this.isInternalAudioTransition = true;
+        this.internalTransitionUntilMs = Date.now() + 350;
         try {
           this.audioEl.setAttribute('data-convx-url', nextUrl);
           this.audioEl.src = nextUrl;
+          this.audioEl.load();
         } finally {
           this.isInternalAudioTransition = false;
         }
+        this.flushPendingBlobRevokes();
       }
       const targetRate = this.isIosDevice ? 1 : this.dsp.playbackRate;
       if (Math.abs(this.audioEl.playbackRate - targetRate) > 0.001) {
@@ -2162,21 +2411,35 @@ export class ConvxAudioEngine {
       this.updateMediaSessionMetadata(candidate, true);
       this.syncMediaPositionState(candidate.durationSec, true);
       void this.audioEl.play().catch((err: unknown) => {
-        if ((err as { name?: string })?.name === 'AbortError') return;
+        const errName = (err as { name?: string })?.name;
+        if (errName === 'AbortError') return;
+        if (errName === 'NotAllowedError') {
+          this.setBuffering(false);
+          this.isPlaying = false;
+          if (this.currentSong) {
+            this.updateMediaSessionMetadata(this.currentSong, false);
+          }
+          this.onPlayStateChange?.(false);
+          return;
+        }
         if (nextToken === this.playToken && this.isPlaying && this.fallbackAttemptedToken !== nextToken) {
           this.markTrackFailed(candidate, cached?.resolvedVideoId);
           this.handleStreamFailure(candidate, nextToken);
         }
       });
 
-      // Immediately advance upcoming queue cache & trigger background resolve for what comes next
-      // (ensures preloading continues even if iOS throttles React renders while locked/backgrounded)
+      // Immediately advance upcoming queue cache & trigger background resolve + blob pre-buffering
       this.upcomingSongs = this.upcomingSongs.slice(chosenIdx + 1);
-      for (const upcoming of this.upcomingSongs.slice(0, 2)) {
+      for (const upcoming of this.upcomingSongs.slice(0, 4)) {
         if (!upcoming.localObjectUrl && !upcoming.streamUrl) {
-          void this.resolveTrackInBackground(upcoming);
+          void this.resolveTrackInBackground(upcoming).then((entry) => {
+            if (entry.status === 'ready' && entry.streamUrl) {
+              this.triggerUpcomingBlobPrefetches();
+            }
+          });
         }
       }
+      this.triggerUpcomingBlobPrefetches();
 
       this.onTimeUpdate?.(0, candidate.durationSec);
       this.onAutoAdvanced?.(candidate);
