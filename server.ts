@@ -405,9 +405,25 @@ async function startServer() {
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', meta.mimeType);
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.setHeader('X-Convx-Provider', meta.provider);
     res.setHeader('X-Convx-Preview', meta.isPreview ? '1' : '0');
+
+    const pipeFile = (streamOpts?: { start: number; end: number }) => {
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(meta.filePath, streamOpts);
+      req.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
+    };
 
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -424,11 +440,11 @@ async function startServer() {
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
       res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(meta.filePath, { start, end }).pipe(res);
+      pipeFile({ start, end });
     } else {
       res.status(200);
       res.setHeader('Content-Length', String(fileSize));
-      fs.createReadStream(meta.filePath).pipe(res);
+      pipeFile();
     }
   });
 

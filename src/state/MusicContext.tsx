@@ -60,10 +60,16 @@ import {
 const SETTINGS_STORAGE_KEY = 'convx_settings_v1';
 const LIBRARY_STORAGE_KEY = 'convx_library_v1';
 
+const isIosDevice =
+  typeof navigator !== 'undefined' &&
+  (/iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+
 const isTouchDevice =
   typeof window !== 'undefined' &&
   ((typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
-    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+    isIosDevice ||
+    /Android/i.test(navigator.userAgent || ''));
 
 export const DEFAULT_HOME_SECTIONS = [
   { id: 'hero', label: 'Featured Card', visible: true },
@@ -324,6 +330,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...DEFAULT_SETTINGS,
       ...loaded,
       themeMode: 'dark',
+      backgroundSafeAudio: isIosDevice ? true : (loaded.backgroundSafeAudio ?? DEFAULT_SETTINGS.backgroundSafeAudio),
       glass: { ...DEFAULT_SETTINGS.glass, ...(loaded.glass || {}) },
       wallpaper: { ...DEFAULT_SETTINGS.wallpaper, ...(loaded.wallpaper || {}) },
     };
@@ -567,13 +574,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           if (realDurationSec && Number.isFinite(realDurationSec) && realDurationSec > 5) {
             const activeIdx = queueIndexRef.current;
-            setQueue((prev) =>
-              prev.map((item, idx) =>
-                idx === activeIdx && Math.abs(item.durationSec - realDurationSec) > 3
-                  ? { ...item, durationSec: Math.round(realDurationSec) }
-                  : item,
-              ),
-            );
+            setQueue((prev) => {
+              const target = prev[activeIdx];
+              if (!target || Math.abs(target.durationSec - realDurationSec) <= 3) return prev;
+              return prev.map((item, idx) =>
+                idx === activeIdx ? { ...item, durationSec: Math.round(realDurationSec) } : item,
+              );
+            });
           }
         },
         onTrackEnded: () => nextTrackRef.current(true),
@@ -905,29 +912,31 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs, tasteProfile]);
 
-  // Pre-resolve the next 2 upcoming tracks via /api/resolve?id=... before `ended`
+  // Pre-resolve the next 3 upcoming tracks via /api/resolve?id=... before `ended`
   useEffect(() => {
     if (!currentSong || queue.length === 0) {
-      engineRef.current?.preloadNext(null, null);
+      engineRef.current?.preloadNext(null, null, null);
       return;
     }
 
+    const pickOffsetFrom = (startIdx: number, offset: number): Song | null => {
+      if (startIdx < 0 || queue.length === 0) return null;
+      if (repeat === 'one') return queue[startIdx] ?? null;
+      const idx = startIdx + offset;
+      if (idx < queue.length) return queue[idx];
+      if (repeat === 'all' && queue.length > 1) return queue[idx % queue.length];
+      return null;
+    };
+
     const rawNext = plannedNextIdx >= 0 ? queue[plannedNextIdx] : null;
+    const rawAfter = plannedNextIdx >= 0 ? pickOffsetFrom(plannedNextIdx, 1) : null;
+    const rawThird = plannedNextIdx >= 0 ? pickOffsetFrom(plannedNextIdx, 2) : null;
+
     const nextCandidate = rawNext ? resolveEffectiveSong(rawNext) : null;
+    const afterNext = rawAfter ? resolveEffectiveSong(rawAfter) : null;
+    const thirdNext = rawThird ? resolveEffectiveSong(rawThird) : null;
 
-    let afterNextRaw: Song | null = null;
-    if (repeat === 'one' && nextCandidate) {
-      afterNextRaw = rawNext;
-    } else if (plannedNextIdx >= 0) {
-      if (plannedNextIdx + 1 < queue.length) {
-        afterNextRaw = queue[plannedNextIdx + 1];
-      } else if (repeat === 'all' && queue.length > 1) {
-        afterNextRaw = queue[0];
-      }
-    }
-    const afterNext = afterNextRaw ? resolveEffectiveSong(afterNextRaw) : null;
-
-    engineRef.current?.preloadNext(nextCandidate, afterNext);
+    engineRef.current?.preloadNext(nextCandidate, afterNext, thirdNext);
   }, [currentSong, queue, plannedNextIdx, repeat, resolveEffectiveSong]);
 
   // Handle synchronous background auto-advance triggered directly by AudioEngine deck handoff
@@ -1129,8 +1138,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (settings.crossfadeEnabled && outgoing && incoming) {
         if (settings.autoDjEnabled) {
           const plan = planDjMix(outgoing.beatGrid, incoming.beatGrid, settings.crossfadeDurationSec);
-          setActiveDjPlan(plan);
-          startSongInternal(incoming, plan.crossfadeSec, plan.incomingSpeedAdjustment);
+          const safeSpeed = isIosDevice || settings.backgroundSafeAudio ? 1.0 : plan.incomingSpeedAdjustment;
+          setActiveDjPlan({ ...plan, incomingSpeedAdjustment: safeSpeed });
+          startSongInternal(incoming, plan.crossfadeSec, safeSpeed);
         } else {
           const plainPlan: DjMixPlan = {
             tier: 'PLAIN_CROSSFADE',
@@ -1155,6 +1165,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       settings.crossfadeEnabled,
       settings.autoDjEnabled,
       settings.crossfadeDurationSec,
+      settings.backgroundSafeAudio,
       songs,
       personalizedSongs,
       tasteProfile,

@@ -56,10 +56,6 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
-            urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
-            handler: 'NetworkOnly',
-          },
-          {
             urlPattern: /^https:\/\/(i\.ytimg\.com|lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|i\.scdn\.co|cdn-images\.dzcdn\.net)\/.*/i,
             handler: 'StaleWhileRevalidate',
             options: {

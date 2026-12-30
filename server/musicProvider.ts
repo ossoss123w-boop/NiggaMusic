@@ -209,6 +209,10 @@ const MODIFIER_WORDS = [
   'acoustic',
   'demo',
   'dj',
+  'break intro',
+  'velocity',
+  'intro',
+  'outro',
 ];
 
 const COMPACT_MODIFIERS = [
@@ -2141,15 +2145,20 @@ async function tryInnerTubeRestPlayer(
       if (!preferred?.url) continue;
 
       const isMp4 = Boolean(preferred.mimeType?.includes('mp4'));
-      const cached = await downloadToCache(
-        key,
-        preferred.url,
-        isMp4 ? 'm4a' : 'webm',
-        isMp4 ? 'audio/mp4' : 'audio/webm',
-        `YouTube Music InnerTube (${c.name})`,
-        false,
-      );
-      if (cached) return { cached, loginBlocked };
+      if (!isMp4) {
+        const remuxed = await transcodeAudioUrlToM4a(key, preferred.url, `YouTube Music InnerTube (${c.name})`);
+        if (remuxed) return { cached: remuxed, loginBlocked };
+      } else {
+        const cached = await downloadToCache(
+          key,
+          preferred.url,
+          'm4a',
+          'audio/mp4',
+          `YouTube Music InnerTube (${c.name})`,
+          false,
+        );
+        if (cached) return { cached, loginBlocked };
+      }
     } catch {
       // try next InnerTube client
     }
@@ -2221,7 +2230,7 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
               url = preferred.url || '';
             }
             if (url) {
-              const isMp4 = preferred.mime_type?.includes('mp4');
+              const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
               const dlHeaders: Record<string, string> =
                 client === 'TV'
                   ? { 'User-Agent': Constants.CLIENTS.TV.USER_AGENT }
@@ -2231,15 +2240,17 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
                         Origin: 'https://www.youtube.com',
                         Referer: 'https://www.youtube.com/',
                       };
-              const cached = await downloadToCache(
-                key,
-                url,
-                isMp4 ? 'm4a' : 'webm',
-                isMp4 ? 'audio/mp4' : 'audio/webm',
-                `YouTube Music Direct (${client})`,
-                false,
-                dlHeaders,
-              );
+              const cached = isMp4
+                ? await downloadToCache(
+                    key,
+                    url,
+                    'm4a',
+                    'audio/mp4',
+                    `YouTube Music Direct (${client})`,
+                    false,
+                    dlHeaders,
+                  )
+                : await transcodeAudioUrlToM4a(key, url, `YouTube Music Direct (${client})`, dlHeaders);
               if (cached) {
                 ytConsecutiveLoginBlocks = 0;
                 ytDirectBlockedUntil = 0;
@@ -2285,14 +2296,258 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
   return null;
 }
 
+async function transcodeAudioUrlToM4a(
+  key: string,
+  url: string,
+  provider: string,
+  extraHeaders?: Record<string, string>,
+): Promise<CachedAudioMeta | null> {
+  await ensureCacheDir();
+  if (!(await hasFfmpegBinary())) return null;
+  const filePath = path.join(CACHE_DIR, `${key}.m4a`);
+  const tempPath = `${filePath}.tmp`;
+  const args: string[] = ['-y', '-loglevel', 'error'];
+  if (extraHeaders && Object.keys(extraHeaders).length > 0) {
+    const hdr = Object.entries(extraHeaders)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join('\r\n');
+    args.push('-headers', `${hdr}\r\n`);
+  }
+  args.push('-i', url, '-vn', '-c:a', 'aac', '-b:a', '192k', '-f', 'mp4', '-movflags', '+faststart', tempPath);
+
+  const ok = await new Promise<boolean>((resolve) => {
+    const ff = spawn('ffmpeg', args);
+    const timer = setTimeout(() => {
+      ff.kill('SIGKILL');
+      resolve(false);
+    }, 18000);
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+    ff.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+
+  if (!ok) {
+    await fsp.unlink(tempPath).catch(() => {});
+    return null;
+  }
+
+  try {
+    const stat = await fsp.stat(tempPath);
+    if (stat.size < 8192) {
+      await fsp.unlink(tempPath).catch(() => {});
+      return null;
+    }
+    await fsp.rename(tempPath, filePath);
+    const meta: CachedAudioMeta = {
+      key,
+      filePath,
+      mimeType: 'audio/mp4',
+      size: stat.size,
+      provider,
+      isPreview: false,
+      createdAt: Date.now(),
+      lastAccessAt: Date.now(),
+    };
+    memoryCacheIndex.set(key, meta);
+    await pruneCacheIfNeeded();
+    return meta;
+  } catch {
+    await fsp.unlink(tempPath).catch(() => {});
+    return null;
+  }
+}
+
+// Pure-TS DES-ECB decryptor for JioSaavn encrypted_media_url (key "38346591", Node 22 OpenSSL 3 compatible)
+const DES_PC1 = [
+  57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+  63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+];
+const DES_PC2 = [
+  14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+  41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+];
+const DES_SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+const DES_IP = [
+  58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+  62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+  57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+  61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+];
+const DES_FP = [
+  40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+  38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+  36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+  34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+];
+const DES_E = [
+  32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
+  16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+];
+const DES_P = [
+  16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+  2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+];
+const DES_S = [
+  [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
+  [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
+  [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
+  [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
+  [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
+  [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
+  [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
+  [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
+];
+
+function decryptJioSaavnMediaUrl(encryptedBase64: string): string | null {
+  try {
+    const data = Buffer.from(encryptedBase64.trim(), 'base64');
+    if (data.length === 0 || data.length % 8 !== 0) return null;
+    const keyBytes = Buffer.from('38346591', 'utf8');
+    const getBit = (buf: Buffer, pos1: number) => ((buf[(pos1 - 1) >> 3] >> (7 - ((pos1 - 1) & 7))) & 1);
+    const permute = (bits: number[], table: number[]) => table.map((p) => bits[p - 1]);
+
+    const keyBits: number[] = [];
+    for (let i = 1; i <= 64; i++) keyBits.push(getBit(keyBytes, i));
+    const cd = permute(keyBits, DES_PC1);
+    let c = cd.slice(0, 28);
+    let d = cd.slice(28, 56);
+    const subkeys: number[][] = [];
+    for (const shift of DES_SHIFTS) {
+      c = c.slice(shift).concat(c.slice(0, shift));
+      d = d.slice(shift).concat(d.slice(0, shift));
+      subkeys.push(permute(c.concat(d), DES_PC2));
+    }
+
+    const out = Buffer.alloc(data.length);
+    for (let off = 0; off < data.length; off += 8) {
+      const block = data.subarray(off, off + 8);
+      const bits: number[] = [];
+      for (let i = 1; i <= 64; i++) bits.push(getBit(block, i));
+      const ip = permute(bits, DES_IP);
+      let l = ip.slice(0, 32);
+      let r = ip.slice(32, 64);
+      for (let round = 15; round >= 0; round--) {
+        const exp = permute(r, DES_E);
+        const k = subkeys[round];
+        const xored = exp.map((b, idx) => b ^ k[idx]);
+        const sOut: number[] = [];
+        for (let box = 0; box < 8; box++) {
+          const b6 = xored.slice(box * 6, box * 6 + 6);
+          const row = (b6[0] << 1) | b6[5];
+          const col = (b6[1] << 3) | (b6[2] << 2) | (b6[3] << 1) | b6[4];
+          const val = DES_S[box][row * 16 + col];
+          sOut.push((val >> 3) & 1, (val >> 2) & 1, (val >> 1) & 1, val & 1);
+        }
+        const f = permute(sOut, DES_P);
+        const nextR = l.map((b, idx) => b ^ f[idx]);
+        l = r;
+        r = nextR;
+      }
+      const preOut = r.concat(l);
+      const finalBits = permute(preOut, DES_FP);
+      for (let b = 0; b < 8; b++) {
+        let byte = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          byte = (byte << 1) | finalBits[b * 8 + bit];
+        }
+        out[off + b] = byte;
+      }
+    }
+
+    const pad = out[out.length - 1];
+    if (pad < 1 || pad > 8) return null;
+    for (let i = out.length - pad; i < out.length; i++) {
+      if (out[i] !== pad) return null;
+    }
+    const plain = out.subarray(0, out.length - pad).toString('utf8').trim();
+    if (!/^https?:\/\//i.test(plain)) return null;
+    return plain.replace(/_96\.mp4(\?|$)/, '_320.mp4$1');
+  } catch {
+    return null;
+  }
+}
+
 async function tryJioSaavn(
   title: string,
   artist: string,
   durationSec: number,
   key: string,
 ): Promise<CachedAudioMeta | null> {
+  const cleanArtist = splitArtists(artist)[0] || artist;
+  const q = `${normalizeText(title)} ${normalizeText(cleanArtist)}`.trim();
+
+  // 1) Official JioSaavn search API with local DES-ECB URL decryption (no third-party 429 limits)
   try {
-    const q = `${normalizeText(title)} ${normalizeText(artist.split(',')[0] || artist)}`.trim();
+    const res = await fetch(
+      `https://www.jiosaavn.com/api.php?__call=search.getResults&p=1&q=${encodeURIComponent(q)}&_format=json&_marker=0&ctx=web6dot0&n=8`,
+      {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        },
+      },
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        results?: Array<{
+          song?: string;
+          duration?: string | number;
+          primary_artists?: string;
+          more_info?: {
+            encrypted_media_url?: string;
+            artistMap?: { primary_artists?: Array<{ name?: string }> };
+          };
+          encrypted_media_url?: string;
+        }>;
+      };
+      let bestUrl = '';
+      let bestScore = -1;
+      for (const item of json.results || []) {
+        const candTitle = item.song || '';
+        const candArtist =
+          item.more_info?.artistMap?.primary_artists?.map((a) => a.name).filter(Boolean).join(' ') ||
+          item.primary_artists ||
+          '';
+        if (hasUnwantedModifier(candTitle, title, candArtist, artist)) continue;
+        const tContain = tokenContainment(candTitle, title);
+        const tOverlap = tokenOverlap(candTitle, title);
+        const artistCheck = hasValidArtistMatch(`${candArtist} ${candTitle}`, artist);
+        if (tContain < 0.75 || tOverlap < 0.5 || !artistCheck.matched) continue;
+
+        const candDur = Number(item.duration || 0);
+        const durDiff = durationSec > 0 && candDur > 0 ? Math.abs(candDur - durationSec) : 0;
+        const maxAllowedDiff = durationSec > 0 ? Math.max(10, Math.round(durationSec * 0.08)) : 20;
+        if (durationSec > 0 && candDur > 0 && durDiff > maxAllowedDiff) continue;
+
+        const enc = item.encrypted_media_url || item.more_info?.encrypted_media_url;
+        const dl = enc ? decryptJioSaavnMediaUrl(enc) : null;
+        const score = tOverlap * 2 + artistCheck.score * 1.5 - durDiff * 0.02;
+        if (dl && score > bestScore) {
+          bestScore = score;
+          bestUrl = dl;
+        }
+      }
+      if (bestUrl && bestScore >= 1.5) {
+        const ok = await downloadToCache(key, bestUrl, 'm4a', 'audio/mp4', 'JioSaavn 320k', false);
+        if (ok) return ok;
+        const fallback160 = bestUrl.replace(/_320\.mp4(\?|$)/, '_160.mp4$1');
+        if (fallback160 !== bestUrl) {
+          const ok160 = await downloadToCache(key, fallback160, 'm4a', 'audio/mp4', 'JioSaavn 160k', false);
+          if (ok160) return ok160;
+        }
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  // 2) Secondary JioSaavn mirror fallback
+  try {
     const res = await fetch(`https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=8`, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
@@ -2324,7 +2579,7 @@ async function tryJioSaavn(
 
       const candDur = Number(item.duration || 0);
       const durDiff = durationSec > 0 && candDur > 0 ? Math.abs(candDur - durationSec) : 0;
-      const maxAllowedDiff = durationSec > 0 ? Math.max(7, Math.round(durationSec * 0.05)) : 20;
+      const maxAllowedDiff = durationSec > 0 ? Math.max(10, Math.round(durationSec * 0.08)) : 20;
       if (durationSec > 0 && candDur > 0 && durDiff > maxAllowedDiff) continue;
 
       const score = tOverlap * 2 + artistCheck.score * 1.5 - durDiff * 0.02;
@@ -2348,10 +2603,13 @@ interface ScTrack {
   title?: string;
   duration?: number;
   policy?: string;
+  streamable?: boolean;
+  track_authorization?: string;
   user?: { username?: string; verified?: boolean };
   media?: {
     transcodings?: Array<{
       url?: string;
+      snipped?: boolean;
       format?: { protocol?: string; mime_type?: string };
     }>;
   };
@@ -2367,9 +2625,10 @@ async function trySoundCloud(
   if (!clientId) return null;
 
   const cleanArtist = splitArtists(artist)[0] || artist.trim();
+  const cleanTitle = stripBracketsForSearch(title) || title.trim();
   const queries = [
-    `${cleanArtist} ${title}`.trim(),
-    `${title} ${cleanArtist}`.trim(),
+    `${cleanArtist} ${cleanTitle}`.trim(),
+    `${cleanTitle} ${cleanArtist}`.trim(),
   ];
 
   const allCandidates: ScTrack[] = [];
@@ -2404,7 +2663,7 @@ async function trySoundCloud(
       const candUser = track.user?.username || '';
       if (
         !hasUnwantedModifier(candTitle, title, candUser, artist) &&
-        tokenContainment(candTitle, title) >= 0.8 &&
+        tokenContainment(candTitle, cleanTitle) >= 0.78 &&
         normalizeText(candUser) === normalizeText(cleanArtist)
       ) {
         referenceDurationSec = dur;
@@ -2415,8 +2674,9 @@ async function trySoundCloud(
 
   const scored = allCandidates
     .map((track) => {
+      if (track.streamable === false || track.policy === 'SNIP') return null;
       const transcodings = (track.media?.transcodings || []).filter(
-        (tr) => tr.format?.protocol === 'progressive' || tr.format?.protocol === 'hls',
+        (tr) => !tr.snipped && (tr.format?.protocol === 'progressive' || tr.format?.protocol === 'hls'),
       );
       if (transcodings.length === 0) return null;
 
@@ -2424,28 +2684,28 @@ async function trySoundCloud(
       const candUser = track.user?.username || '';
       const combined = `${candUser} ${candTitle}`;
       const dur = Math.round((track.duration || 0) / 1000);
-      if (track.policy === 'SNIP' || dur <= 35) return null;
+      if (dur <= 35) return null;
 
       if (hasUnwantedModifier(candTitle, title, candUser, artist)) return null;
 
-      const tContain = tokenContainment(candTitle, title);
-      if (tContain < 0.75) return null;
+      const tContain = tokenContainment(candTitle, cleanTitle);
+      if (tContain < 0.68) return null;
 
       const artistCheck = hasValidArtistMatch(combined, artist);
       if (!artistCheck.matched) return null;
 
-      const titleOverlap = tokenOverlap(candTitle, `${cleanArtist} ${title}`);
-      if (titleOverlap < 0.35 && tokenOverlap(candTitle, title) < 0.5) return null;
+      const titleOverlap = tokenOverlap(candTitle, `${cleanArtist} ${cleanTitle}`);
+      if (titleOverlap < 0.3 && tokenOverlap(candTitle, cleanTitle) < 0.45) return null;
 
       if (referenceDurationSec > 0) {
-        const maxAllowedDiff = Math.max(7, Math.round(referenceDurationSec * 0.04));
+        const maxAllowedDiff = Math.max(12, Math.round(referenceDurationSec * 0.08));
         if (Math.abs(dur - referenceDurationSec) > maxAllowedDiff) return null;
       }
 
-      let score = tContain * 3.0 + artistCheck.score * 2.5 + tokenOverlap(candTitle, title) * 1.4;
+      let score = tContain * 3.0 + artistCheck.score * 2.5 + tokenOverlap(candTitle, cleanTitle) * 1.4;
       if (referenceDurationSec > 0) {
         const diff = Math.abs(dur - referenceDurationSec);
-        score += Math.max(0, 2.5 - diff * 0.25);
+        score += Math.max(0, 2.5 - diff * 0.2);
       }
 
       const normUser = normalizeText(candUser);
@@ -2474,7 +2734,10 @@ async function trySoundCloud(
 
   for (const cand of scored.slice(0, 3)) {
     try {
-      const streamMeta = (await fetch(`${cand.chosen.url}?client_id=${clientId}`, {
+      const authParam = cand.track.track_authorization
+        ? `&track_authorization=${encodeURIComponent(cand.track.track_authorization)}`
+        : '';
+      const streamMeta = (await fetch(`${cand.chosen.url}?client_id=${clientId}${authParam}`, {
         signal: AbortSignal.timeout(5000),
       }).then((r) => r.json())) as { url?: string };
       if (!streamMeta?.url) continue;
@@ -2500,6 +2763,71 @@ async function trySoundCloud(
   }
 
   return null;
+}
+
+async function tryAudius(
+  title: string,
+  artist: string,
+  durationSec: number,
+  key: string,
+): Promise<CachedAudioMeta | null> {
+  const cleanArtist = splitArtists(artist)[0] || artist.trim();
+  const cleanTitle = stripBracketsForSearch(title) || title.trim();
+  const q = `${cleanArtist} ${cleanTitle}`.trim();
+  if (!q) return null;
+
+  try {
+    const r = await fetch(
+      `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=BYMONTA`,
+      { signal: AbortSignal.timeout(5500) },
+    );
+    if (!r.ok) return null;
+    const json = (await r.json()) as {
+      data?: Array<{
+        id?: string;
+        title?: string;
+        duration?: number;
+        is_streamable?: boolean;
+        user?: { name?: string };
+      }>;
+    };
+
+    let bestId = '';
+    let bestScore = -1;
+    for (const t of (json.data || []).slice(0, 12)) {
+      if (t.is_streamable === false || !t.id) continue;
+      const dur = Math.round(Number(t.duration || 0));
+      if (dur < 35 || dur > 900) continue;
+      const candTitle = t.title || '';
+      const candArtist = t.user?.name || '';
+      if (hasUnwantedModifier(candTitle, title, candArtist, artist)) continue;
+      const tContain = tokenContainment(candTitle, cleanTitle);
+      if (tContain < 0.7) continue;
+      const artistCheck = hasValidArtistMatch(`${candArtist} ${candTitle}`, artist);
+      if (!artistCheck.matched) continue;
+      if (durationSec > 0) {
+        const maxDiff = Math.max(12, Math.round(durationSec * 0.08));
+        if (Math.abs(dur - durationSec) > maxDiff) continue;
+      }
+      const score = tContain * 2.5 + artistCheck.score * 2 + tokenOverlap(candTitle, cleanTitle);
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = String(t.id);
+      }
+    }
+
+    if (!bestId || bestScore < 2.2) return null;
+    return await downloadToCache(
+      key,
+      `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(bestId)}/stream?app_name=BYMONTA`,
+      'mp3',
+      'audio/mpeg',
+      'Audius Full',
+      false,
+    );
+  } catch {
+    return null;
+  }
 }
 
 async function tryDeezerOrItunesFallback(
@@ -2737,10 +3065,31 @@ export async function resolveTrackAudio(params: {
       const targetVid = await resolveYouTubeVideoId(params);
       let res = isValidVideoId(targetVid) ? await tryYoutubeDirect(targetVid, key) : null;
       if (!res && params.title && params.artist) {
-        res = await trySoundCloud(params.title, params.artist, params.durationSec, key);
-      }
-      if (!res && params.title && params.artist) {
-        res = await tryJioSaavn(params.title, params.artist, params.durationSec, key);
+        const [scRes, jioRes, audRes] = await Promise.all([
+          trySoundCloud(params.title, params.artist, params.durationSec, `${key}_sc`).catch(() => null),
+          tryJioSaavn(params.title, params.artist, params.durationSec, `${key}_jio`).catch(() => null),
+          tryAudius(params.title, params.artist, params.durationSec, `${key}_aud`).catch(() => null),
+        ]);
+        const winner = jioRes || scRes || audRes;
+        if (winner) {
+          // Promote winner under canonical cache key and clean up secondary files
+          for (const extra of [jioRes, scRes, audRes]) {
+            if (extra && extra !== winner && extra.filePath !== winner.filePath) {
+              memoryCacheIndex.delete(extra.key);
+              void fsp.unlink(extra.filePath).catch(() => {});
+            }
+          }
+          const ext = path.extname(winner.filePath) || '.m4a';
+          const canonicalPath = path.join(CACHE_DIR, `${key}${ext}`);
+          if (winner.filePath !== canonicalPath) {
+            await fsp.rename(winner.filePath, canonicalPath).catch(() => {});
+            memoryCacheIndex.delete(winner.key);
+            winner.key = key;
+            winner.filePath = fs.existsSync(canonicalPath) ? canonicalPath : winner.filePath;
+            memoryCacheIndex.set(key, winner);
+          }
+          res = winner;
+        }
       }
       if (!res) {
         failedAudioCache.set(key, Date.now());
