@@ -726,12 +726,104 @@ export async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums'
     ingestRawSearchJson(doc, expectedType);
   }
 
-  // Last-resort fallback via youtubei.js only if direct WEB_REMIX yields 0 tracks
+  // Fallback to Piped + Deezer if direct WEB_REMIX returned nothing or was throttled
+  if (songs.length === 0 && albums.length === 0 && artists.length === 0 && playlists.length === 0) {
+    try {
+      const qEnc = encodeURIComponent(cleanQuery);
+      const fetchDz = async (p: string) => {
+        try {
+          const r = await fetch(`https://api.deezer.com${p}`, { signal: AbortSignal.timeout(2500) });
+          if (!r.ok) return [] as Array<Record<string, unknown>>;
+          const j = (await r.json()) as { data?: Array<Record<string, unknown>> };
+          return Array.isArray(j.data) ? j.data : [];
+        } catch {
+          return [] as Array<Record<string, unknown>>;
+        }
+      };
+      const [dzTracks, dzArtists, dzAlbums, dzPlaylists] = await Promise.all([
+        scope === 'all' || scope === 'songs' ? fetchDz(`/search?q=${qEnc}&limit=18`) : Promise.resolve([]),
+        scope === 'all' || scope === 'artists' ? fetchDz(`/search/artist?q=${qEnc}&limit=10`) : Promise.resolve([]),
+        scope === 'all' || scope === 'albums' ? fetchDz(`/search/album?q=${qEnc}&limit=12`) : Promise.resolve([]),
+        scope === 'all' || scope === 'playlists' ? fetchDz(`/search/playlist?q=${qEnc}&limit=10`) : Promise.resolve([]),
+      ]);
+      for (const row of dzTracks) {
+        const idNum = row.id;
+        const title = String(row.title || '').trim();
+        if (!idNum || !title) continue;
+        const artistObj = row.artist as { id?: number; name?: string } | undefined;
+        const albumObj = row.album as { id?: number; title?: string; cover_xl?: string; cover_big?: string } | undefined;
+        const vid = `dz-${idNum}`;
+        songs.push({
+          id: vid,
+          videoId: vid,
+          title,
+          artist: String(artistObj?.name || 'Artist').trim(),
+          artistId: artistObj?.id ? `dz-art-${artistObj.id}` : `ytm-art-${vid}`,
+          album: String(albumObj?.title || 'Single').trim(),
+          albumId: albumObj?.id ? `dz-alb-${albumObj.id}` : `ytm-alb-${vid}`,
+          durationSec: typeof row.duration === 'number' && row.duration > 0 ? Math.round(row.duration) : 200,
+          artworkUrl: String(albumObj?.cover_xl || albumObj?.cover_big || ''),
+          explicit: Boolean(row.explicit_lyrics),
+          source: 'ytm',
+        });
+      }
+      for (const row of dzArtists) {
+        if (!row.id || !row.name) continue;
+        const bid = `dz-art-${row.id}`;
+        addCard({
+          type: 'artist',
+          id: bid,
+          browseId: bid,
+          title: String(row.name),
+          subtitle: typeof row.nb_fan === 'number' ? `${Math.round(row.nb_fan / 1000)}K fans` : 'Artist',
+          artworkUrl: String(row.picture_xl || row.picture_big || ''),
+          artist: String(row.name),
+          artistId: bid,
+        });
+      }
+      for (const row of dzAlbums) {
+        if (!row.id || !row.title) continue;
+        const artistObj = row.artist as { id?: number; name?: string } | undefined;
+        const bid = `dz-alb-${row.id}`;
+        addCard({
+          type: 'album',
+          id: bid,
+          browseId: bid,
+          title: String(row.title),
+          subtitle: artistObj?.name ? `Album • ${artistObj.name}` : 'Album',
+          artworkUrl: String(row.cover_xl || row.cover_big || ''),
+          artist: artistObj?.name,
+          artistId: artistObj?.id ? `dz-art-${artistObj.id}` : undefined,
+        });
+      }
+      for (const row of dzPlaylists) {
+        if (!row.id || !row.title) continue;
+        const userObj = row.user as { name?: string } | undefined;
+        const bid = `dz-pl-${row.id}`;
+        addCard({
+          type: 'playlist',
+          id: bid,
+          browseId: bid,
+          title: String(row.title),
+          subtitle: userObj?.name ? `Playlist • ${userObj.name}` : 'Playlist',
+          artworkUrl: String(row.picture_xl || row.picture_big || ''),
+          artist: userObj?.name,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Last-resort fallback via youtubei.js only if still 0 tracks
   if ((scope === 'all' || scope === 'songs') && songs.length === 0) {
     try {
       const yt = await getYt();
-      const ytRes = await yt.search(cleanQuery, { type: 'video' });
-      for (const v of ytRes.videos || []) {
+      const ytRes = await Promise.race([
+        yt.search(cleanQuery, { type: 'video' }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      ]);
+      for (const v of ytRes?.videos || []) {
         const raw = v as unknown as Record<string, unknown>;
         const vid = String(raw.id || raw.video_id || '');
         if (!isValidVideoId(vid)) continue;
@@ -912,6 +1004,115 @@ export async function getYtmExplore() {
 }
 
 export async function getYtmAlbum(browseId: string) {
+  if (browseId.startsWith('dz-alb-')) {
+    const dzId = browseId.slice('dz-alb-'.length);
+    const res = await fetch(`https://api.deezer.com/album/${encodeURIComponent(dzId)}`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error('Album not found');
+    const alb = (await res.json()) as {
+      title?: string;
+      release_date?: string;
+      cover_xl?: string;
+      cover_big?: string;
+      artist?: { id?: number; name?: string };
+      tracks?: { data?: Array<{ id?: number; title?: string; duration?: number; explicit_lyrics?: boolean; artist?: { id?: number; name?: string } }> };
+    };
+    const title = alb.title || 'Album';
+    const art = alb.cover_xl || alb.cover_big || '';
+    const artistName = alb.artist?.name || 'Artist';
+    const tracks: YtmTrack[] = (alb.tracks?.data || [])
+      .filter((t) => t.id && t.title)
+      .map((t) => ({
+        id: `dz-${t.id}`,
+        videoId: `dz-${t.id}`,
+        title: String(t.title),
+        artist: t.artist?.name || artistName,
+        artistId: t.artist?.id ? `dz-art-${t.artist.id}` : alb.artist?.id ? `dz-art-${alb.artist.id}` : browseId,
+        album: title,
+        albumId: browseId,
+        durationSec: typeof t.duration === 'number' && t.duration > 0 ? Math.round(t.duration) : 200,
+        artworkUrl: art,
+        explicit: Boolean(t.explicit_lyrics),
+        source: 'ytm',
+      }));
+    return {
+      id: browseId,
+      title,
+      subtitle: `${artistName}${alb.release_date ? ` · ${alb.release_date.slice(0, 4)}` : ''}`,
+      description: `${title} by ${artistName}`,
+      artworkUrl: art,
+      tracks,
+    };
+  }
+
+  if (browseId.startsWith('OLAK')) {
+    const yt = await getYt();
+    let title = 'Album';
+    let subtitle = 'Album';
+    const tracks: YtmTrack[] = [];
+
+    try {
+      const ytmPl = await yt.music.getPlaylist(`VL${browseId}`);
+      const hdr = ytmPl.header as { title?: unknown; subtitle?: unknown } | undefined;
+      title = textOf(hdr?.title) || title;
+      subtitle = textOf(hdr?.subtitle) || subtitle;
+      const art = pickThumb(hdr, 544);
+      for (const raw of ytmPl.items || []) {
+        const parsed = parseYtmTrack(raw);
+        if (parsed) {
+          tracks.push({
+            ...parsed,
+            album: title,
+            albumId: browseId,
+            artworkUrl: parsed.artworkUrl || art,
+          });
+        }
+      }
+    } catch {
+      // try standard getPlaylist below
+    }
+
+    if (tracks.length === 0) {
+      const pl = await yt.getPlaylist(browseId);
+      title = pl.info?.title?.replace(/^Album\s*[-–]\s*/i, '').trim() || title;
+      subtitle = pl.info?.author?.name ? `Album · ${pl.info.author.name}` : subtitle;
+      for (const raw of pl.items || []) {
+        const item = raw as unknown as Record<string, unknown>;
+        const vid = String(item.id || item.video_id || '');
+        if (!isValidVideoId(vid)) continue;
+        const author = item.author as { name?: string; channel_id?: string } | undefined;
+        const dur = item.duration as { seconds?: number } | undefined;
+        const thumbs = item.thumbnails as Array<{ url?: string }> | undefined;
+        tracks.push({
+          id: `ytm-${vid}`,
+          videoId: vid,
+          title: textOf(item.title) || 'Track',
+          artist: (author?.name || pl.info?.author?.name || 'Artist').replace(/\s*-\s*Topic$/i, '').trim(),
+          artistId: author?.channel_id || `ytm-art-${vid}`,
+          album: title,
+          albumId: browseId,
+          durationSec: typeof dur?.seconds === 'number' && dur.seconds > 0 ? Math.round(dur.seconds) : 200,
+          artworkUrl: upgradeThumb(thumbs?.[0]?.url, 544) || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          source: 'ytm',
+        });
+      }
+    } else if (title === 'Album') {
+      const pl = await yt.getPlaylist(browseId).catch(() => null);
+      if (pl?.info?.title) {
+        title = pl.info.title.replace(/^Album\s*[-–]\s*/i, '').trim() || title;
+        for (const tr of tracks) tr.album = title;
+      }
+    }
+
+    return {
+      id: browseId,
+      title,
+      subtitle,
+      description: subtitle,
+      artworkUrl: tracks[0]?.artworkUrl || '',
+      tracks,
+    };
+  }
+
   const yt = await getYt();
   const alb = await yt.music.getAlbum(browseId);
   const title = textOf(alb.header?.title) || 'Album';
@@ -940,6 +1141,60 @@ export async function getYtmAlbum(browseId: string) {
 }
 
 export async function getYtmArtist(browseId: string) {
+  if (browseId.startsWith('dz-art-')) {
+    const dzId = browseId.slice('dz-art-'.length);
+    const [artRes, topRes, albRes] = await Promise.all([
+      fetch(`https://api.deezer.com/artist/${encodeURIComponent(dzId)}`, { signal: AbortSignal.timeout(5000) }),
+      fetch(`https://api.deezer.com/artist/${encodeURIComponent(dzId)}/top?limit=25`, { signal: AbortSignal.timeout(5000) }),
+      fetch(`https://api.deezer.com/artist/${encodeURIComponent(dzId)}/albums?limit=20`, { signal: AbortSignal.timeout(5000) }),
+    ]);
+    if (!artRes.ok) throw new Error('Artist not found');
+    const art = (await artRes.json()) as { name?: string; nb_fan?: number; picture_xl?: string; picture_big?: string };
+    const topJson = topRes.ok ? ((await topRes.json()) as { data?: Array<Record<string, unknown>> }) : { data: [] };
+    const albJson = albRes.ok ? ((await albRes.json()) as { data?: Array<Record<string, unknown>> }) : { data: [] };
+    const name = art.name || 'Artist';
+    const artUrl = art.picture_xl || art.picture_big || '';
+    const topSongs: YtmTrack[] = (topJson.data || [])
+      .filter((t) => t.id && t.title)
+      .map((t) => {
+        const albObj = t.album as { id?: number; title?: string; cover_xl?: string; cover_big?: string } | undefined;
+        return {
+          id: `dz-${t.id}`,
+          videoId: `dz-${t.id}`,
+          title: String(t.title),
+          artist: name,
+          artistId: browseId,
+          album: String(albObj?.title || 'Single'),
+          albumId: albObj?.id ? `dz-alb-${albObj.id}` : `dz-alb-${t.id}`,
+          durationSec: typeof t.duration === 'number' && t.duration > 0 ? Math.round(t.duration) : 200,
+          artworkUrl: albObj?.cover_xl || albObj?.cover_big || artUrl,
+          explicit: Boolean(t.explicit_lyrics),
+          source: 'ytm',
+        };
+      });
+    const albums: YtmCardItem[] = (albJson.data || [])
+      .filter((a) => a.id && a.title)
+      .map((a) => ({
+        type: 'album' as const,
+        id: `dz-alb-${a.id}`,
+        browseId: `dz-alb-${a.id}`,
+        title: String(a.title),
+        subtitle: a.release_date ? `Album · ${String(a.release_date).slice(0, 4)}` : 'Album',
+        artworkUrl: String(a.cover_xl || a.cover_big || artUrl),
+        artist: name,
+        artistId: browseId,
+      }));
+    return {
+      id: browseId,
+      name,
+      subscribers: art.nb_fan ? `${Math.round(art.nb_fan / 1000)}K fans` : 'Artist',
+      bio: `${name} catalog`,
+      artworkUrl: artUrl || topSongs[0]?.artworkUrl || '',
+      topSongs,
+      albums,
+    };
+  }
+
   const yt = await getYt();
   const art = await yt.music.getArtist(browseId);
   const name = textOf(art.header?.title) || 'Artist';
@@ -976,6 +1231,47 @@ export async function getYtmArtist(browseId: string) {
 }
 
 export async function getYtmPlaylist(browseId: string) {
+  if (browseId.startsWith('dz-pl-')) {
+    const dzId = browseId.slice('dz-pl-'.length);
+    const res = await fetch(`https://api.deezer.com/playlist/${encodeURIComponent(dzId)}`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error('Playlist not found');
+    const pl = (await res.json()) as {
+      title?: string;
+      picture_xl?: string;
+      picture_big?: string;
+      creator?: { name?: string };
+      tracks?: { data?: Array<Record<string, unknown>> };
+    };
+    const title = pl.title || 'Playlist';
+    const art = pl.picture_xl || pl.picture_big || '';
+    const tracks: YtmTrack[] = (pl.tracks?.data || [])
+      .filter((t) => t.id && t.title)
+      .map((t) => {
+        const artistObj = t.artist as { id?: number; name?: string } | undefined;
+        const albObj = t.album as { id?: number; title?: string; cover_xl?: string; cover_big?: string } | undefined;
+        return {
+          id: `dz-${t.id}`,
+          videoId: `dz-${t.id}`,
+          title: String(t.title),
+          artist: String(artistObj?.name || 'Artist'),
+          artistId: artistObj?.id ? `dz-art-${artistObj.id}` : browseId,
+          album: String(albObj?.title || 'Single'),
+          albumId: albObj?.id ? `dz-alb-${albObj.id}` : browseId,
+          durationSec: typeof t.duration === 'number' && t.duration > 0 ? Math.round(t.duration) : 200,
+          artworkUrl: albObj?.cover_xl || albObj?.cover_big || art,
+          explicit: Boolean(t.explicit_lyrics),
+          source: 'ytm',
+        };
+      });
+    return {
+      id: browseId,
+      title,
+      subtitle: pl.creator?.name ? `Playlist · ${pl.creator.name}` : 'Playlist',
+      artworkUrl: art || tracks[0]?.artworkUrl || '',
+      tracks,
+    };
+  }
+
   const yt = await getYt();
   const pl = await yt.music.getPlaylist(browseId);
   const title = textOf(pl.header?.title) || 'Playlist';
@@ -996,6 +1292,7 @@ export async function getYtmPlaylist(browseId: string) {
 }
 
 export async function getYtmUpNext(videoId: string): Promise<YtmTrack[]> {
+  if (!isValidVideoId(videoId)) return [];
   const yt = await getYt();
   const up = await yt.music.getUpNext(videoId);
   const out: YtmTrack[] = [];
@@ -1514,8 +1811,8 @@ export async function resolveTrackAudio(params: {
 
   const work = (async (): Promise<CachedAudioMeta | null> => {
     try {
-      // 1. Direct YouTube (if unblocked in deployment region)
-      if (params.videoId) {
+      // 1. Direct YouTube (if valid 11-char ID and unblocked in deployment region)
+      if (isValidVideoId(params.videoId)) {
         const ytDirect = await tryYoutubeDirect(params.videoId, key);
         if (ytDirect) return ytDirect;
       }

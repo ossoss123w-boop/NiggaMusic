@@ -60,7 +60,7 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
           {
-            urlPattern: /^https:\/\/(i\.ytimg\.com|lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|i\.scdn\.co)\/.*/i,
+            urlPattern: /^https:\/\/(i\.ytimg\.com|lh3\.googleusercontent\.com|yt3\.googleusercontent\.com|i\.scdn\.co|cdn-images\.dzcdn\.net)\/.*/i,
             handler: 'StaleWhileRevalidate',
             options: {
               cacheName: 'artwork-cache',
