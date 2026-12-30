@@ -72,9 +72,10 @@ declare global {
 }
 
 const RESOLVE_CACHE_TTL_MS = 18 * 60 * 1000;
-const RESOLVE_TIMEOUT_MS = 3500;
+const RESOLVE_TIMEOUT_MS = 2500;
 const STREAM_LOAD_TIMEOUT_MS = 6500;
-const FAST_START_BUDGET_MS = 1800;
+const FAST_START_BUDGET_MS = 400;
+const BACKEND_COOLDOWN_MS = 3 * 60 * 1000;
 
 let ytApiPromise: Promise<YTNamespace> | null = null;
 
@@ -263,6 +264,7 @@ export class ConvxAudioEngine {
   private fallbackAttemptedToken = -1;
   private isAdvancing = false;
   private isUserPausing = false;
+  private backendStreamCooldownUntil = 0;
   private streamLoadTimer: number | null = null;
   private visibilityTimers: number[] = [];
 
@@ -915,6 +917,7 @@ export class ConvxAudioEngine {
         );
 
         if (data.ready === false || data.ok === false) {
+          this.backendStreamCooldownUntil = Date.now() + BACKEND_COOLDOWN_MS;
           const ytEntry: ResolvedTrackEntry = {
             status: 'yt-fallback',
             streamUrl: null,
@@ -928,6 +931,7 @@ export class ConvxAudioEngine {
           return ytEntry;
         }
 
+        this.backendStreamCooldownUntil = 0;
         const rawUrl = (data.streamUrl || data.url || '').trim();
         const streamUrl = rawUrl
           ? apiUrl(rawUrl)
@@ -974,10 +978,13 @@ export class ConvxAudioEngine {
     const queueList = [nextSong, secondNextSong].filter((s): s is Song => Boolean(s));
     this.upcomingSongs = queueList;
 
-    for (const candidate of queueList) {
-      if (!candidate.localObjectUrl && !candidate.streamUrl) {
-        void this.resolveTrackInBackground(candidate);
-      }
+    if (Date.now() < this.backendStreamCooldownUntil) {
+      return;
+    }
+
+    const first = queueList[0];
+    if (first && !first.localObjectUrl && !first.streamUrl) {
+      void this.resolveTrackInBackground(first);
     }
   }
 
@@ -1276,12 +1283,21 @@ export class ConvxAudioEngine {
     this.isUserPausing = false;
     this.isAdvancing = false;
 
+    // Immediately halt any outgoing audio / YouTube playback so the old track
+    // never keeps playing or leaking its timestamp while the new track loads.
+    this.activePipeline = 'hw';
+    this.stopYouTubePlayer();
+    if (!this.audioEl.paused) {
+      this.audioEl.pause();
+    }
+
     this.currentSong = song;
     this.positionSec = Math.max(0, startAtSec);
     this.stepIndex = Math.floor(this.positionSec * 2);
     this.isPlaying = true;
     this.lastTickMs = performance.now();
 
+    this.onTimeUpdate?.(this.positionSec, song.durationSec);
     this.ensureAudioSessionPlayback();
     this.updateMediaSessionMetadata(song, true);
 
@@ -1302,6 +1318,8 @@ export class ConvxAudioEngine {
           const ytVid = cached.resolvedVideoId || (isValidYouTubeVideoId(song.videoId) ? song.videoId : undefined);
           await this.playWithYouTubePlayer(song, startAtSec, token, ytVid);
         }
+      } else if (isValidYouTubeVideoId(song.videoId) && Date.now() < this.backendStreamCooldownUntil) {
+        await this.playWithYouTubePlayer(song, startAtSec, token, song.videoId);
       } else {
         this.setBuffering(true);
         const resolvePromise = this.resolveTrackInBackground(song);

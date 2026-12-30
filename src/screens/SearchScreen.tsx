@@ -79,7 +79,7 @@ export const SearchScreen: React.FC = () => {
           if (active) setSuggestions(list);
         })
         .catch(() => {});
-    }, 140);
+    }, 100);
 
     const searchTimer = window.setTimeout(() => {
       setLoadingRemote(true);
@@ -104,7 +104,7 @@ export const SearchScreen: React.FC = () => {
         .finally(() => {
           if (active) setLoadingRemote(false);
         });
-    }, 240);
+    }, 150);
 
     return () => {
       active = false;

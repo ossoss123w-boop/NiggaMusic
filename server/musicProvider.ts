@@ -477,11 +477,12 @@ function parseYtmCard(raw: unknown): YtmCardItem | null {
   };
 }
 
-const YTM_SEARCH_CACHE_TTL_MS = 2 * 60 * 1000;
+const YTM_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const ytmSearchCache = new Map<
   string,
   { data: { songs: YtmTrack[]; albums: YtmCardItem[]; artists: YtmCardItem[]; playlists: YtmCardItem[] }; at: number }
 >();
+const ytmSuggestCache = new Map<string, { data: string[]; at: number }>();
 
 const YTM_SCOPE_PARAMS: Record<'songs' | 'albums' | 'artists' | 'playlists', string> = {
   songs: 'EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ==',
@@ -665,7 +666,7 @@ async function fetchYtmWebRemixSearch(query: string, params?: string): Promise<R
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3400);
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
       const res = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
         method: 'POST',
@@ -1078,9 +1079,14 @@ export async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums'
 export async function getYtmSuggestions(query: string): Promise<string[]> {
   const clean = query.trim();
   if (!clean) return [];
+  const cacheKey = clean.toLowerCase();
+  const cached = ytmSuggestCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) {
+    return cached.data;
+  }
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
       const res = await fetch('https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false', {
         method: 'POST',
@@ -1123,7 +1129,15 @@ export async function getYtmSuggestions(query: string): Promise<string[]> {
           if (txt && !out.includes(txt)) out.push(txt);
         }
       }
-      return out.slice(0, 8);
+      const list = out.slice(0, 8);
+      if (list.length > 0) {
+        ytmSuggestCache.set(cacheKey, { data: list, at: Date.now() });
+        if (ytmSuggestCache.size > 120) {
+          const first = ytmSuggestCache.keys().next().value;
+          if (first) ytmSuggestCache.delete(first);
+        }
+      }
+      return list;
     } finally {
       clearTimeout(timer);
     }
@@ -1761,6 +1775,9 @@ let ytPlayerClientCreatedAt = 0;
 let ytDirectBlockedUntil = 0;
 let ytConsecutiveLoginBlocks = 0;
 let ytDlpBinaryCache: string | null | undefined = undefined;
+let visitorDataCache: { value: string; at: number } | null = null;
+const failedAudioCache = new Map<string, number>();
+const FAILED_AUDIO_TTL_MS = 3 * 60 * 1000;
 
 async function getPlayerYt(forceFresh = false): Promise<Innertube> {
   const stale = Date.now() - ytPlayerClientCreatedAt > 15 * 60 * 1000;
@@ -1847,7 +1864,7 @@ async function tryYtDlpAudio(videoId: string, key: string): Promise<CachedAudioM
     const timer = setTimeout(() => {
       proc.kill('SIGKILL');
       resolve(false);
-    }, 28000);
+    }, 9000);
     proc.on('close', (code) => {
       clearTimeout(timer);
       resolve(code === 0);
@@ -1893,6 +1910,9 @@ async function tryYtDlpAudio(videoId: string, key: string): Promise<CachedAudioM
 async function fetchInnerTubeVisitorData(): Promise<string> {
   const configured = (process.env.YT_VISITOR_DATA || '').trim();
   if (configured) return configured;
+  if (visitorDataCache && Date.now() - visitorDataCache.at < 30 * 60 * 1000) {
+    return visitorDataCache.value;
+  }
   try {
     const r = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
       method: 'POST',
@@ -1910,22 +1930,29 @@ async function fetchInnerTubeVisitorData(): Promise<string> {
           },
         },
       }),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2200),
     });
     if (r.ok) {
       const j = (await r.json()) as { responseContext?: { visitorData?: string } };
-      if (j.responseContext?.visitorData) return j.responseContext.visitorData;
+      if (j.responseContext?.visitorData) {
+        visitorDataCache = { value: j.responseContext.visitorData, at: Date.now() };
+        return visitorDataCache.value;
+      }
     }
   } catch {
     // ignore
   }
-  return '';
+  return visitorDataCache?.value || '';
 }
 
-async function tryInnerTubeRestPlayer(videoId: string, key: string): Promise<CachedAudioMeta | null> {
+async function tryInnerTubeRestPlayer(
+  videoId: string,
+  key: string,
+): Promise<{ cached: CachedAudioMeta | null; loginBlocked: boolean }> {
   const visitorData = await fetchInnerTubeVisitorData();
   const cookie = (process.env.YTM_COOKIE || process.env.YT_COOKIE || '').trim();
   const poToken = (process.env.YT_PO_TOKEN || '').trim();
+  let loginBlocked = false;
 
   const clients: Array<{
     name: string;
@@ -1979,7 +2006,7 @@ async function tryInnerTubeRestPlayer(videoId: string, key: string): Promise<Cac
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(2600),
+        signal: AbortSignal.timeout(2000),
       });
       if (!res.ok) continue;
       const json = (await res.json()) as {
@@ -1988,7 +2015,10 @@ async function tryInnerTubeRestPlayer(videoId: string, key: string): Promise<Cac
           adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
         };
       };
-      if (json.playabilityStatus?.status !== 'OK') continue;
+      if (json.playabilityStatus?.status !== 'OK') {
+        if (json.playabilityStatus?.status === 'LOGIN_REQUIRED') loginBlocked = true;
+        continue;
+      }
 
       const audioFormats = (json.streamingData?.adaptiveFormats || [])
         .filter((f) => f.url && f.mimeType?.startsWith('audio/'))
@@ -2005,12 +2035,12 @@ async function tryInnerTubeRestPlayer(videoId: string, key: string): Promise<Cac
         `YouTube Music InnerTube (${c.name})`,
         false,
       );
-      if (cached) return cached;
+      if (cached) return { cached, loginBlocked };
     } catch {
       // try next InnerTube client
     }
   }
-  return null;
+  return { cached: null, loginBlocked };
 }
 
 async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAudioMeta | null> {
@@ -2019,21 +2049,36 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
   const hasAuthHints = Boolean(
     (process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN || '').trim(),
   );
-  const directCooldownActive = !hasAuthHints && Date.now() < ytDirectBlockedUntil;
+  if (!hasAuthHints && Date.now() < ytDirectBlockedUntil) {
+    return null;
+  }
 
-  if (!directCooldownActive) {
-    let sawLoginBlock = false;
+  let sawLoginBlock = false;
+
+  // Try lightweight InnerTube REST player first (zero JS player parsing overhead)
+  const restResult = await tryInnerTubeRestPlayer(videoId, key);
+  if (restResult.cached) {
+    ytConsecutiveLoginBlocks = 0;
+    ytDirectBlockedUntil = 0;
+    return restResult.cached;
+  }
+  if (restResult.loginBlocked) {
+    sawLoginBlock = true;
+  }
+
+  // Only invoke heavy Innertube player parser if REST wasn't explicitly login-blocked
+  if (!sawLoginBlock || hasAuthHints) {
     try {
       const yt = await Promise.race([
         getPlayerYt(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
       ]);
       if (yt) {
         for (const client of ['ANDROID', 'ANDROID_VR'] as const) {
           try {
             const info = await Promise.race([
               yt.getBasicInfo(videoId, { client }),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2400)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
             ]);
             if (!info) continue;
             if (info.playability_status?.status !== 'OK') {
@@ -2070,25 +2115,18 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
     } catch {
       ytPlayerClientPromise = null;
     }
+  }
 
-    // Fallback: direct InnerTube REST player call with fresh visitorData
-    const restCached = await tryInnerTubeRestPlayer(videoId, key);
-    if (restCached) {
-      ytConsecutiveLoginBlocks = 0;
-      ytDirectBlockedUntil = 0;
-      return restCached;
-    }
-
-    if (sawLoginBlock && !hasAuthHints) {
-      ytConsecutiveLoginBlocks += 1;
-      if (ytConsecutiveLoginBlocks >= 2) {
-        ytDirectBlockedUntil = Date.now() + 5 * 60 * 1000;
-        ytPlayerClientPromise = null;
-      }
+  if (sawLoginBlock && !hasAuthHints) {
+    ytConsecutiveLoginBlocks += 1;
+    if (ytConsecutiveLoginBlocks >= 1) {
+      ytDirectBlockedUntil = Date.now() + 5 * 60 * 1000;
+      ytPlayerClientPromise = null;
+      return null;
     }
   }
 
-  // Fallback: yt-dlp CLI extractor when available on the host
+  // Fallback: yt-dlp CLI extractor when available on the host (skipped when IP is login-blocked)
   const ytdlpCached = await tryYtDlpAudio(videoId, key);
   if (ytdlpCached) {
     ytConsecutiveLoginBlocks = 0;
@@ -2453,14 +2491,32 @@ export async function resolveTrackAudio(params: {
     return existing;
   }
 
+  const failedAt = failedAudioCache.get(key);
+  if (failedAt && Date.now() - failedAt < FAILED_AUDIO_TTL_MS) {
+    return null;
+  }
+
   const inflight = inFlightResolves.get(key);
   if (inflight) return inflight;
 
   const work = (async (): Promise<CachedAudioMeta | null> => {
     try {
       const targetVid = await resolveYouTubeVideoId(params);
-      if (!isValidVideoId(targetVid)) return null;
-      return await tryYoutubeDirect(targetVid, key);
+      if (!isValidVideoId(targetVid)) {
+        failedAudioCache.set(key, Date.now());
+        return null;
+      }
+      const res = await tryYoutubeDirect(targetVid, key);
+      if (!res) {
+        failedAudioCache.set(key, Date.now());
+        if (failedAudioCache.size > 200) {
+          const first = failedAudioCache.keys().next().value;
+          if (first) failedAudioCache.delete(first);
+        }
+      } else {
+        failedAudioCache.delete(key);
+      }
+      return res;
     } finally {
       inFlightResolves.delete(key);
     }

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import {
   getSyncedLyrics,
+  getYt,
   getYtmAlbum,
   getYtmArtist,
   getYtmExplore,
@@ -414,6 +415,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NGAF server listening on http://0.0.0.0:${PORT}`);
+    void getYt().catch(() => {});
   });
 }
 
