@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import {
+  getSoundCloudClientId,
   getSyncedLyrics,
   getYt,
   getYtmAlbum,
@@ -416,6 +417,7 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NGAF server listening on http://0.0.0.0:${PORT}`);
     void getYt().catch(() => {});
+    void getSoundCloudClientId().catch(() => {});
   });
 }
 

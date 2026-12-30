@@ -122,6 +122,7 @@ export async function fetchYtmExplore(): Promise<YtmExploreResponse> {
 
 const CLIENT_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
 const clientSearchCache = new Map<string, { data: YtmSearchResponse; at: number }>();
+const inFlightSearches = new Map<string, Promise<YtmSearchResponse>>();
 const clientSuggestCache = new Map<string, { data: string[]; at: number }>();
 
 function combineSignals(external?: AbortSignal, timeoutMs = 11000): {
@@ -158,22 +159,37 @@ export async function searchYtmCatalog(
     return cached.data;
   }
 
+  const inflight = inFlightSearches.get(cacheKey);
+  if (inflight && !externalSignal) {
+    return inflight;
+  }
+
   const params = new URLSearchParams({ q: normalized, scope });
   const { signal, cleanup } = combineSignals(externalSignal, 11000);
-  try {
-    const res = await fetch(apiUrl(`/api/ytm/search?${params.toString()}`), { signal });
-    const data = await parseJsonOrThrow<YtmSearchResponse>(res, 'YouTube Music search failed');
-    if (data.songs.length > 0 || data.albums.length > 0 || data.artists.length > 0 || data.playlists.length > 0) {
-      clientSearchCache.set(cacheKey, { data, at: Date.now() });
-      if (clientSearchCache.size > 60) {
-        const firstKey = clientSearchCache.keys().next().value;
-        if (firstKey) clientSearchCache.delete(firstKey);
+  const work = (async (): Promise<YtmSearchResponse> => {
+    try {
+      const res = await fetch(apiUrl(`/api/ytm/search?${params.toString()}`), { signal });
+      const data = await parseJsonOrThrow<YtmSearchResponse>(res, 'YouTube Music search failed');
+      if (data.songs.length > 0 || data.albums.length > 0 || data.artists.length > 0 || data.playlists.length > 0) {
+        clientSearchCache.set(cacheKey, { data, at: Date.now() });
+        if (clientSearchCache.size > 60) {
+          const firstKey = clientSearchCache.keys().next().value;
+          if (firstKey) clientSearchCache.delete(firstKey);
+        }
+      }
+      return data;
+    } finally {
+      cleanup();
+      if (!externalSignal) {
+        inFlightSearches.delete(cacheKey);
       }
     }
-    return data;
-  } finally {
-    cleanup();
+  })();
+
+  if (!externalSignal) {
+    inFlightSearches.set(cacheKey, work);
   }
+  return work;
 }
 
 export async function fetchYtmSuggestions(query: string, externalSignal?: AbortSignal): Promise<string[]> {

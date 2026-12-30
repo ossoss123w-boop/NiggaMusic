@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, Loader2, Search, X } from 'lucide-react';
 import { useMusic } from '../state/MusicContext';
 import { ArtworkImage } from '../components/ArtworkImage';
@@ -46,9 +46,12 @@ export const SearchScreen: React.FC = () => {
   const [remoteArtists, setRemoteArtists] = useState<YtmCardItem[]>([]);
   const [remotePlaylists, setRemotePlaylists] = useState<YtmCardItem[]>([]);
 
+  const instantNextSearchRef = useRef(false);
+
   // Pick up quick search from desktop Sidebar
   useEffect(() => {
     if (pendingSearchQuery.trim()) {
+      instantNextSearchRef.current = true;
       setQuery(pendingSearchQuery.trim());
       setPendingSearchQuery('');
     }
@@ -72,6 +75,8 @@ export const SearchScreen: React.FC = () => {
     const controller = new AbortController();
     let active = true;
     setSearchError(null);
+    const isInstant = instantNextSearchRef.current;
+    instantNextSearchRef.current = false;
 
     const suggestTimer = window.setTimeout(() => {
       fetchYtmSuggestions(q, controller.signal)
@@ -79,7 +84,7 @@ export const SearchScreen: React.FC = () => {
           if (active) setSuggestions(list);
         })
         .catch(() => {});
-    }, 100);
+    }, isInstant ? 0 : 70);
 
     const searchTimer = window.setTimeout(() => {
       setLoadingRemote(true);
@@ -104,7 +109,7 @@ export const SearchScreen: React.FC = () => {
         .finally(() => {
           if (active) setLoadingRemote(false);
         });
-    }, 150);
+    }, isInstant ? 0 : 85);
 
     return () => {
       active = false;
@@ -114,13 +119,13 @@ export const SearchScreen: React.FC = () => {
     };
   }, [q, scope, settings.localOnlyMode, registerSongs]);
 
-  // Local matches (imported files + local playlists/albums)
+  // Instant matches (local files + already loaded catalog/history songs)
   const localMatchedSongs = useMemo(
     () =>
       qLower
         ? songs.filter(
             (s) =>
-              (s.isLocal || settings.localOnlyMode) &&
+              (!settings.localOnlyMode || s.isLocal) &&
               (s.title.toLowerCase().includes(qLower) ||
                 s.artist.toLowerCase().includes(qLower) ||
                 s.album.toLowerCase().includes(qLower)),
@@ -240,6 +245,7 @@ export const SearchScreen: React.FC = () => {
               key={sug}
               type="button"
               onClick={() => {
+                instantNextSearchRef.current = true;
                 setQuery(sug);
                 addSearchQuery(sug);
               }}
@@ -291,7 +297,10 @@ export const SearchScreen: React.FC = () => {
                 <button
                   key={item}
                   type="button"
-                  onClick={() => setQuery(item)}
+                  onClick={() => {
+                    instantNextSearchRef.current = true;
+                    setQuery(item);
+                  }}
                   className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                 >
                   <Clock className="w-4 h-4 text-neutral-400 shrink-0" />
@@ -311,7 +320,10 @@ export const SearchScreen: React.FC = () => {
                   <button
                     key={sug}
                     type="button"
-                    onClick={() => setQuery(sug)}
+                    onClick={() => {
+                      instantNextSearchRef.current = true;
+                      setQuery(sug);
+                    }}
                     className="px-3.5 py-2 rounded-xl bg-[var(--convx-card)] border border-black/[0.06] dark:border-white/[0.08] text-xs font-semibold hover:border-[var(--convx-accent)] transition"
                   >
                     {sug}

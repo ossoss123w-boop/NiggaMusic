@@ -478,10 +478,9 @@ function parseYtmCard(raw: unknown): YtmCardItem | null {
 }
 
 const YTM_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
-const ytmSearchCache = new Map<
-  string,
-  { data: { songs: YtmTrack[]; albums: YtmCardItem[]; artists: YtmCardItem[]; playlists: YtmCardItem[] }; at: number }
->();
+type SearchResultPayload = { songs: YtmTrack[]; albums: YtmCardItem[]; artists: YtmCardItem[]; playlists: YtmCardItem[] };
+const ytmSearchCache = new Map<string, { data: SearchResultPayload; at: number }>();
+const inFlightYtmSearches = new Map<string, Promise<SearchResultPayload>>();
 const ytmSuggestCache = new Map<string, { data: string[]; at: number }>();
 
 const YTM_SCOPE_PARAMS: Record<'songs' | 'albums' | 'artists' | 'playlists', string> = {
@@ -787,7 +786,10 @@ async function searchYouTubeVideosDirect(query: string): Promise<YtmTrack[]> {
   }
 }
 
-export async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums' | 'artists' | 'playlists' = 'all') {
+export async function searchYtm(
+  query: string,
+  scope: 'all' | 'songs' | 'albums' | 'artists' | 'playlists' = 'all',
+): Promise<SearchResultPayload> {
   const cleanQuery = query.trim();
   if (!cleanQuery) return { songs: [], albums: [], artists: [], playlists: [] };
 
@@ -797,6 +799,10 @@ export async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums'
     return cached.data;
   }
 
+  const existing = inFlightYtmSearches.get(cacheKey);
+  if (existing) return existing;
+
+  const work = (async (): Promise<SearchResultPayload> => {
   const songs: YtmTrack[] = [];
   const albums: YtmCardItem[] = [];
   const artists: YtmCardItem[] = [];
@@ -1074,6 +1080,14 @@ export async function searchYtm(query: string, scope: 'all' | 'songs' | 'albums'
     }
   }
   return result;
+  })();
+
+  inFlightYtmSearches.set(cacheKey, work);
+  try {
+    return await work;
+  } finally {
+    inFlightYtmSearches.delete(cacheKey);
+  }
 }
 
 export async function getYtmSuggestions(query: string): Promise<string[]> {
@@ -1637,7 +1651,7 @@ export async function getSyncedLyrics(params: {
 
 // ---------- Multi-Source Full-Track Audio Resolver ----------
 
-async function getSoundCloudClientId(forceRefresh = false): Promise<string | null> {
+export async function getSoundCloudClientId(forceRefresh = false): Promise<string | null> {
   if (!forceRefresh && scClientIdCache && Date.now() - scClientIdCache.fetchedAt < 6 * 3600 * 1000) {
     return scClientIdCache.id;
   }
@@ -1707,6 +1721,83 @@ async function downloadToCache(
   return meta;
 }
 
+let hasFfmpegCache: boolean | null = null;
+async function hasFfmpegBinary(): Promise<boolean> {
+  if (hasFfmpegCache !== null) return hasFfmpegCache;
+  hasFfmpegCache = await new Promise<boolean>((resolve) => {
+    const proc = spawn('ffmpeg', ['-version'], { stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      resolve(false);
+    }, 2000);
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+  return hasFfmpegCache;
+}
+
+async function downloadMpegHlsSegmentsToCache(
+  key: string,
+  m3u8Url: string,
+  provider: string,
+): Promise<CachedAudioMeta | null> {
+  try {
+    const m3u8Res = await fetch(m3u8Url, { signal: AbortSignal.timeout(4000) });
+    if (!m3u8Res.ok) return null;
+    const text = await m3u8Res.text();
+    if (/#EXT-X-KEY/i.test(text)) return null; // skip encrypted HLS
+    const base = new URL(m3u8Url);
+    const segmentUrls = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((l) => new URL(l, base).toString());
+    if (segmentUrls.length === 0 || segmentUrls.length > 200) return null;
+
+    const chunks: Buffer[] = new Array(segmentUrls.length);
+    const batchSize = 6;
+    for (let i = 0; i < segmentUrls.length; i += batchSize) {
+      const slice = segmentUrls.slice(i, i + batchSize);
+      const bufs = await Promise.all(
+        slice.map(async (u) => {
+          const r = await fetch(u, { signal: AbortSignal.timeout(5000) });
+          if (!r.ok) throw new Error('segment fetch failed');
+          return Buffer.from(await r.arrayBuffer());
+        }),
+      );
+      bufs.forEach((b, idx) => {
+        chunks[i + idx] = b;
+      });
+    }
+
+    const combined = Buffer.concat(chunks);
+    if (combined.length < 8192) return null;
+    const filePath = path.join(CACHE_DIR, `${key}.mp3`);
+    await fsp.writeFile(filePath, combined);
+    const meta: CachedAudioMeta = {
+      key,
+      filePath,
+      mimeType: 'audio/mpeg',
+      size: combined.length,
+      provider,
+      isPreview: false,
+      createdAt: Date.now(),
+      lastAccessAt: Date.now(),
+    };
+    memoryCacheIndex.set(key, meta);
+    await pruneCacheIfNeeded();
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
 async function remuxHlsToCache(
   key: string,
   m3u8Url: string,
@@ -1714,6 +1805,12 @@ async function remuxHlsToCache(
   provider: string,
 ): Promise<CachedAudioMeta | null> {
   await ensureCacheDir();
+  if (!(await hasFfmpegBinary())) {
+    if (isMpeg) {
+      return downloadMpegHlsSegmentsToCache(key, m3u8Url, provider);
+    }
+    return null;
+  }
   const ext = isMpeg ? 'mp3' : 'm4a';
   const mimeType = isMpeg ? 'audio/mpeg' : 'audio/mp4';
   const filePath = path.join(CACHE_DIR, `${key}.${ext}`);
@@ -1728,7 +1825,7 @@ async function remuxHlsToCache(
     const timer = setTimeout(() => {
       ff.kill('SIGKILL');
       resolve(false);
-    }, 22000);
+    }, 15000);
     ff.on('close', (code) => {
       clearTimeout(timer);
       resolve(code === 0);
@@ -1741,7 +1838,7 @@ async function remuxHlsToCache(
 
   if (!ok) {
     await fsp.unlink(tempPath).catch(() => {});
-    return null;
+    return isMpeg ? downloadMpegHlsSegmentsToCache(key, m3u8Url, provider) : null;
   }
 
   try {
@@ -2316,7 +2413,7 @@ async function trySoundCloud(
       const hlsMpeg = transcodings.find(
         (tr) => tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('mpeg'),
       );
-      const chosen = progressive || hlsMp4 || hlsMpeg;
+      const chosen = progressive || hlsMpeg || hlsMp4;
       if (!chosen?.url) return null;
 
       return { track, chosen, score };
@@ -2502,11 +2599,10 @@ export async function resolveTrackAudio(params: {
   const work = (async (): Promise<CachedAudioMeta | null> => {
     try {
       const targetVid = await resolveYouTubeVideoId(params);
-      if (!isValidVideoId(targetVid)) {
-        failedAudioCache.set(key, Date.now());
-        return null;
+      let res = isValidVideoId(targetVid) ? await tryYoutubeDirect(targetVid, key) : null;
+      if (!res && params.title && params.artist) {
+        res = await trySoundCloud(params.title, params.artist, params.durationSec, key);
       }
-      const res = await tryYoutubeDirect(targetVid, key);
       if (!res) {
         failedAudioCache.set(key, Date.now());
         if (failedAudioCache.size > 200) {

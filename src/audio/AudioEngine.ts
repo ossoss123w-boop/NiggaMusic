@@ -978,10 +978,6 @@ export class ConvxAudioEngine {
     const queueList = [nextSong, secondNextSong].filter((s): s is Song => Boolean(s));
     this.upcomingSongs = queueList;
 
-    if (Date.now() < this.backendStreamCooldownUntil) {
-      return;
-    }
-
     const first = queueList[0];
     if (first && !first.localObjectUrl && !first.streamUrl) {
       void this.resolveTrackInBackground(first);
@@ -1019,9 +1015,11 @@ export class ConvxAudioEngine {
     }
   }
 
-  private stopYouTubePlayer(): void {
+  private stopYouTubePlayer(preserveKeepAlive = false): void {
     this.ytPendingPlay = null;
-    this.stopKeepAliveOnSingleAudio();
+    if (!preserveKeepAlive) {
+      this.stopKeepAliveOnSingleAudio();
+    }
     if (this.ytPlayer && this.ytPlayerReady) {
       try {
         this.ytPlayer.pauseVideo();
@@ -1230,7 +1228,7 @@ export class ConvxAudioEngine {
                 // ignore
               }
             } else if (state === 2 && this.isPlaying && !this.isUserPausing) {
-              if (this.ytAutoResumeCount < 4) {
+              if (this.ytAutoResumeCount < 8) {
                 this.ytAutoResumeCount += 1;
                 if (this.ytAutoResumeTimer !== null) window.clearTimeout(this.ytAutoResumeTimer);
                 this.ytAutoResumeTimer = window.setTimeout(() => {
@@ -1243,7 +1241,7 @@ export class ConvxAudioEngine {
                       // ignore
                     }
                   }
-                }, 180);
+                }, 220);
               }
             } else if (state === 5 && this.isPlaying) {
               try {
@@ -1284,10 +1282,11 @@ export class ConvxAudioEngine {
     this.isAdvancing = false;
 
     // Immediately halt any outgoing audio / YouTube playback so the old track
-    // never keeps playing or leaking its timestamp while the new track loads.
+    // never keeps playing or leaking its timestamp while the new track loads,
+    // while keeping background keep-alive running if already active.
     this.activePipeline = 'hw';
-    this.stopYouTubePlayer();
-    if (!this.audioEl.paused) {
+    this.stopYouTubePlayer(this.keepAliveActive);
+    if (!this.keepAliveActive && !this.audioEl.paused) {
       this.audioEl.pause();
     }
 
