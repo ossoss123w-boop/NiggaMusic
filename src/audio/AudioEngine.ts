@@ -70,6 +70,36 @@ function isValidYouTubeVideoId(id?: string): id is string {
   return Boolean(id && /^[a-zA-Z0-9_-]{11}$/.test(id));
 }
 
+function createSilentKeepAliveWavUrl(): string | null {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined') return null;
+  try {
+    const sampleRate = 8000;
+    const numSamples = 4000; // 0.5s silent mono 8-bit PCM
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples, true);
+    new Uint8Array(buffer, 44).fill(128); // 8-bit unsigned silence = 0x80
+    return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+  } catch {
+    return null;
+  }
+}
+
 function clampYtPlaybackRate(rate: number): number {
   if (!Number.isFinite(rate) || Math.abs(rate - 1.0) <= 0.1) return 1;
   const supported = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -187,6 +217,11 @@ export class ConvxAudioEngine {
   private ytPlayerReady = false;
   private ytPendingPlay: { videoId: string; startSec: number; gen: number } | null = null;
   private ytEndedForGen = -1;
+  private ytAutoResumeCount = 0;
+  private ytAutoResumeTimer: number | null = null;
+  private isUserPausing = false;
+  private ytKeepAliveUrl: string | null = null;
+  private ytKeepAliveAudio: HTMLAudioElement | null = null;
 
   private activeSlot: DeckSlot = 'A';
   private activePipeline: 'hw' | 'dsp' | 'yt' = 'hw';
@@ -365,18 +400,25 @@ export class ConvxAudioEngine {
   private handleVisibilityChange = (): void => {
     if (!this.isPlaying) return;
     if (this.activePipeline === 'yt') {
-      if (this.ytPlayerReady && this.ytPlayer) {
-        try {
-          const st = this.ytPlayer.getPlayerState?.();
-          if (st === 0) {
-            this.handleYtFinished();
-          } else if (st === 2) {
-            this.ytPlayer.playVideo();
+      this.startYtKeepAlive();
+      const ensureYtPlaying = () => {
+        if (!this.isPlaying || this.isUserPausing || this.activePipeline !== 'yt') return;
+        if (this.ytPlayerReady && this.ytPlayer) {
+          try {
+            const st = this.ytPlayer.getPlayerState?.();
+            if (st === 0) {
+              this.handleYtFinished();
+            } else if (st === 2 || st === 5) {
+              this.ytPlayer.playVideo();
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
         }
-      }
+      };
+      ensureYtPlaying();
+      window.setTimeout(ensureYtPlaying, 160);
+      window.setTimeout(ensureYtPlaying, 700);
       return;
     }
     if (this.ctx && this.ctx.state === 'suspended') {
@@ -855,8 +897,38 @@ export class ConvxAudioEngine {
     this.crossfadeDurationSec = Math.max(0, sec);
   }
 
+  private startYtKeepAlive(): void {
+    if (typeof Audio === 'undefined') return;
+    if (!this.ytKeepAliveUrl) {
+      this.ytKeepAliveUrl = createSilentKeepAliveWavUrl();
+    }
+    if (!this.ytKeepAliveUrl) return;
+    if (!this.ytKeepAliveAudio) {
+      const ka = new Audio(this.ytKeepAliveUrl);
+      ka.loop = true;
+      ka.volume = 0.01;
+      ka.setAttribute('playsinline', '');
+      ka.setAttribute('webkit-playsinline', '');
+      this.ytKeepAliveAudio = ka;
+    }
+    if (this.ytKeepAliveAudio.paused) {
+      this.ytKeepAliveAudio.play().catch(() => {});
+    }
+  }
+
+  private stopYtKeepAlive(): void {
+    if (this.ytAutoResumeTimer !== null) {
+      window.clearTimeout(this.ytAutoResumeTimer);
+      this.ytAutoResumeTimer = null;
+    }
+    if (this.ytKeepAliveAudio && !this.ytKeepAliveAudio.paused) {
+      this.ytKeepAliveAudio.pause();
+    }
+  }
+
   private stopYouTubePlayer(): void {
     this.ytPendingPlay = null;
+    this.stopYtKeepAlive();
     if (this.ytPlayer && this.ytPlayerReady) {
       try {
         this.ytPlayer.pauseVideo();
@@ -944,6 +1016,9 @@ export class ConvxAudioEngine {
 
     this.pauseAllDecks();
     this.activePipeline = 'yt';
+    this.isUserPausing = false;
+    this.ytAutoResumeCount = 0;
+    this.startYtKeepAlive();
     this.setBuffering(true);
 
     try {
@@ -978,7 +1053,7 @@ export class ConvxAudioEngine {
         container.id = 'convx-yt-audio-container';
         container.setAttribute('aria-hidden', 'true');
         container.style.cssText =
-          'position:fixed;bottom:0;right:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;overflow:hidden;';
+          'position:fixed;bottom:0;right:0;width:2px;height:2px;opacity:0.002;pointer-events:none;z-index:0;overflow:hidden;';
         const targetEl = document.createElement('div');
         targetEl.id = 'convx-yt-audio-target';
         container.appendChild(targetEl);
@@ -992,8 +1067,8 @@ export class ConvxAudioEngine {
       }
 
       this.ytPlayer = new YT.Player(mountEl, {
-        width: '1',
-        height: '1',
+        width: '2',
+        height: '2',
         videoId: targetVideoId,
         playerVars: {
           autoplay: 1,
@@ -1047,7 +1122,9 @@ export class ConvxAudioEngine {
             if (state === 3) {
               this.setBuffering(true);
             } else if (state === 1) {
+              this.ytAutoResumeCount = 0;
               this.setBuffering(false);
+              this.startYtKeepAlive();
               try {
                 this.ytPlayer?.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
                 this.ytPlayer?.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
@@ -1059,6 +1136,23 @@ export class ConvxAudioEngine {
                 if (dur > 0) this.syncMediaPositionState(dur);
               } catch {
                 // ignore
+              }
+            } else if (state === 2 && this.isPlaying && !this.isUserPausing) {
+              // OS / browser throttled or paused iframe while screen locked or tab backgrounded: auto-recover
+              if (this.ytAutoResumeCount < 4) {
+                this.ytAutoResumeCount += 1;
+                if (this.ytAutoResumeTimer !== null) window.clearTimeout(this.ytAutoResumeTimer);
+                this.ytAutoResumeTimer = window.setTimeout(() => {
+                  this.ytAutoResumeTimer = null;
+                  if (this.isPlaying && !this.isUserPausing && this.activePipeline === 'yt') {
+                    try {
+                      this.startYtKeepAlive();
+                      this.ytPlayer?.playVideo();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }, 180);
               }
             } else if (state === 5 && this.isPlaying) {
               try {
@@ -1184,6 +1278,7 @@ export class ConvxAudioEngine {
   }
 
   public async pause(): Promise<void> {
+    this.isUserPausing = true;
     this.isPlaying = false;
     this.crossfadeInProgress = false;
     this.stopSynthTimer();
@@ -1195,12 +1290,15 @@ export class ConvxAudioEngine {
 
   public async resume(): Promise<void> {
     if (!this.currentSong) return;
+    this.isUserPausing = false;
+    this.ytAutoResumeCount = 0;
     this.isPlaying = true;
     this.lastTickMs = performance.now();
     this.updateMediaSessionMetadata(this.currentSong, true);
 
     if (this.activePipeline === 'yt') {
       if (this.ytPlayer && this.ytPlayerReady) {
+        this.startYtKeepAlive();
         try {
           this.ytPlayer.setVolume(Math.round(Math.max(0, Math.min(1, this.dsp.volume)) * 100));
           this.ytPlayer.setPlaybackRate(clampYtPlaybackRate(this.dsp.playbackRate));
@@ -1299,6 +1397,15 @@ export class ConvxAudioEngine {
     this.preloadedBlobs.clear();
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+    this.stopYtKeepAlive();
+    if (this.ytKeepAliveAudio) {
+      this.ytKeepAliveAudio.src = '';
+      this.ytKeepAliveAudio = null;
+    }
+    if (this.ytKeepAliveUrl) {
+      URL.revokeObjectURL(this.ytKeepAliveUrl);
+      this.ytKeepAliveUrl = null;
     }
     if (this.ytPlayer) {
       try {
@@ -1476,13 +1583,13 @@ export class ConvxAudioEngine {
       if (this.ytPlayerReady && this.ytPlayer) {
         try {
           const state = this.ytPlayer.getPlayerState?.();
-          if (state === 0) {
-            this.handleYtFinished();
-            return;
-          }
           const cur = Number(this.ytPlayer.getCurrentTime?.() || 0);
           const ytDur = Number(this.ytPlayer.getDuration?.() || 0);
           const dur = ytDur > 0 ? ytDur : this.currentSong.durationSec;
+          if (state === 0 || (ytDur > 15 && cur >= ytDur - 0.5 && state !== 1)) {
+            this.handleYtFinished();
+            return;
+          }
           this.positionSec = cur;
           this.onTimeUpdate?.(cur, dur);
           this.syncMediaPositionState(dur);
