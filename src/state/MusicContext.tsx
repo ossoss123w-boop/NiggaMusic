@@ -916,9 +916,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [currentSong, queueIndex, queue.length, repeat, settings.autoplaySimilar, registerSongs, tasteProfile]);
 
-  // Pre-resolve and RAM-buffer upcoming tracks via /api/resolve before `ended`
+  // Pre-resolve and RAM-buffer upcoming tracks via /api/resolve ONLY while actively playing
   useEffect(() => {
-    if (!currentSong || queue.length === 0 || plannedNextIdx < 0) {
+    if (!isPlaying || !currentSong || queue.length === 0 || plannedNextIdx < 0) {
       engineRef.current?.preloadQueue([]);
       return;
     }
@@ -945,7 +945,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     engineRef.current?.preloadQueue(upcoming);
-  }, [currentSong, queue, plannedNextIdx, repeat, resolveEffectiveSong]);
+  }, [isPlaying, currentSong, queue, plannedNextIdx, repeat, resolveEffectiveSong]);
 
   // Handle synchronous background auto-advance triggered directly by AudioEngine deck handoff
   useEffect(() => {

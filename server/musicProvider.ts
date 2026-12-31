@@ -1710,6 +1710,29 @@ async function pruneCacheIfNeeded(): Promise<void> {
   }
 }
 
+function linkAbortSignals(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onParentAbort = () => ctrl.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 async function downloadToCache(
   key: string,
   url: string,
@@ -1718,33 +1741,49 @@ async function downloadToCache(
   provider: string,
   isPreview: boolean,
   extraHeaders?: Record<string, string>,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   await ensureCacheDir();
   const filePath = path.join(CACHE_DIR, `${key}.${ext}`);
-  const r = await fetch(url, {
-    signal: AbortSignal.timeout(18000),
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-      ...(extraHeaders || {}),
-    },
-  });
-  if (!r.ok || !r.body) return null;
-  const buf = Buffer.from(await r.arrayBuffer());
-  if (buf.length < 4096) return null;
-  await fsp.writeFile(filePath, buf);
-  const meta: CachedAudioMeta = {
-    key,
-    filePath,
-    mimeType,
-    size: buf.length,
-    provider,
-    isPreview,
-    createdAt: Date.now(),
-    lastAccessAt: Date.now(),
-  };
-  memoryCacheIndex.set(key, meta);
-  await pruneCacheIfNeeded();
-  return meta;
+  const tempPath = `${filePath}.part-${Math.random().toString(36).slice(2, 8)}`;
+  const { signal, cleanup } = linkAbortSignals(parentSignal, 12000);
+  try {
+    const r = await fetch(url, {
+      signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        ...(extraHeaders || {}),
+      },
+    });
+    if (!r.ok || !r.body || parentSignal?.aborted) return null;
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 4096 || parentSignal?.aborted) return null;
+    await fsp.writeFile(tempPath, buf);
+    if (parentSignal?.aborted) {
+      await fsp.unlink(tempPath).catch(() => {});
+      return null;
+    }
+    await fsp.rename(tempPath, filePath);
+    const meta: CachedAudioMeta = {
+      key,
+      filePath,
+      mimeType,
+      size: buf.length,
+      provider,
+      isPreview,
+      createdAt: Date.now(),
+      lastAccessAt: Date.now(),
+    };
+    memoryCacheIndex.set(key, meta);
+    await pruneCacheIfNeeded();
+    return meta;
+  } catch {
+    await fsp.unlink(tempPath).catch(() => {});
+    return null;
+  } finally {
+    cleanup();
+  }
 }
 
 let hasFfmpegCache: boolean | null = null;
@@ -1772,10 +1811,14 @@ async function downloadMpegHlsSegmentsToCache(
   key: string,
   m3u8Url: string,
   provider: string,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
+  const { signal: m3u8Sig, cleanup: m3u8Cleanup } = linkAbortSignals(parentSignal, 3500);
   try {
-    const m3u8Res = await fetch(m3u8Url, { signal: AbortSignal.timeout(4000) });
-    if (!m3u8Res.ok) return null;
+    const m3u8Res = await fetch(m3u8Url, { signal: m3u8Sig });
+    m3u8Cleanup();
+    if (!m3u8Res.ok || parentSignal?.aborted) return null;
     const text = await m3u8Res.text();
     if (/#EXT-X-KEY/i.test(text)) return null; // skip encrypted HLS
     const base = new URL(m3u8Url);
@@ -1787,14 +1830,20 @@ async function downloadMpegHlsSegmentsToCache(
     if (segmentUrls.length === 0 || segmentUrls.length > 200) return null;
 
     const chunks: Buffer[] = new Array(segmentUrls.length);
-    const batchSize = 6;
+    const batchSize = 8;
     for (let i = 0; i < segmentUrls.length; i += batchSize) {
+      if (parentSignal?.aborted) return null;
       const slice = segmentUrls.slice(i, i + batchSize);
       const bufs = await Promise.all(
         slice.map(async (u) => {
-          const r = await fetch(u, { signal: AbortSignal.timeout(5000) });
-          if (!r.ok) throw new Error('segment fetch failed');
-          return Buffer.from(await r.arrayBuffer());
+          const { signal: segSig, cleanup: segCleanup } = linkAbortSignals(parentSignal, 4500);
+          try {
+            const r = await fetch(u, { signal: segSig });
+            if (!r.ok) throw new Error('segment fetch failed');
+            return Buffer.from(await r.arrayBuffer());
+          } finally {
+            segCleanup();
+          }
         }),
       );
       bufs.forEach((b, idx) => {
@@ -1802,6 +1851,7 @@ async function downloadMpegHlsSegmentsToCache(
       });
     }
 
+    if (parentSignal?.aborted) return null;
     const combined = Buffer.concat(chunks);
     if (combined.length < 8192) return null;
     const filePath = path.join(CACHE_DIR, `${key}.mp3`);
@@ -1820,6 +1870,7 @@ async function downloadMpegHlsSegmentsToCache(
     await pruneCacheIfNeeded();
     return meta;
   } catch {
+    m3u8Cleanup();
     return null;
   }
 }
@@ -1829,11 +1880,13 @@ async function remuxHlsToCache(
   m3u8Url: string,
   isMpeg: boolean,
   provider: string,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   await ensureCacheDir();
   if (!(await hasFfmpegBinary())) {
     if (isMpeg) {
-      return downloadMpegHlsSegmentsToCache(key, m3u8Url, provider);
+      return downloadMpegHlsSegmentsToCache(key, m3u8Url, provider, parentSignal);
     }
     return null;
   }
@@ -1848,28 +1901,36 @@ async function remuxHlsToCache(
 
   const ok = await new Promise<boolean>((resolve) => {
     const ff = spawn('ffmpeg', args);
+    const onAbort = () => {
+      ff.kill('SIGKILL');
+      resolve(false);
+    };
+    parentSignal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       ff.kill('SIGKILL');
       resolve(false);
-    }, 15000);
+    }, 12000);
     ff.on('close', (code) => {
       clearTimeout(timer);
-      resolve(code === 0);
+      parentSignal?.removeEventListener('abort', onAbort);
+      resolve(code === 0 && !parentSignal?.aborted);
     });
     ff.on('error', () => {
       clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onAbort);
       resolve(false);
     });
   });
 
   if (!ok) {
     await fsp.unlink(tempPath).catch(() => {});
-    return isMpeg ? downloadMpegHlsSegmentsToCache(key, m3u8Url, provider) : null;
+    if (parentSignal?.aborted) return null;
+    return isMpeg ? downloadMpegHlsSegmentsToCache(key, m3u8Url, provider, parentSignal) : null;
   }
 
   try {
     const stat = await fsp.stat(tempPath);
-    if (stat.size < 8192) {
+    if (stat.size < 8192 || parentSignal?.aborted) {
       await fsp.unlink(tempPath).catch(() => {});
       return null;
     }
@@ -1957,9 +2018,14 @@ async function resolveYtDlpBinary(): Promise<string | null> {
   return null;
 }
 
-async function tryYtDlpAudio(videoId: string, key: string): Promise<CachedAudioMeta | null> {
+async function tryYtDlpAudio(
+  videoId: string,
+  key: string,
+  parentSignal?: AbortSignal,
+): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   const bin = await resolveYtDlpBinary();
-  if (!bin) return null;
+  if (!bin || parentSignal?.aborted) return null;
   await ensureCacheDir();
 
   const outTemplate = path.join(CACHE_DIR, `${key}.%(ext)s`);
@@ -1984,20 +2050,27 @@ async function tryYtDlpAudio(videoId: string, key: string): Promise<CachedAudioM
 
   const ok = await new Promise<boolean>((resolve) => {
     const proc = spawn(bin, args, { stdio: 'ignore' });
+    const onAbort = () => {
+      proc.kill('SIGKILL');
+      resolve(false);
+    };
+    parentSignal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       proc.kill('SIGKILL');
       resolve(false);
-    }, 9000);
+    }, 7500);
     proc.on('close', (code) => {
       clearTimeout(timer);
-      resolve(code === 0);
+      parentSignal?.removeEventListener('abort', onAbort);
+      resolve(code === 0 && !parentSignal?.aborted);
     });
     proc.on('error', () => {
       clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onAbort);
       resolve(false);
     });
   });
-  if (!ok) return null;
+  if (!ok || parentSignal?.aborted) return null;
 
   for (const [ext, mimeType] of [
     ['m4a', 'audio/mp4'],
@@ -2071,8 +2144,11 @@ async function fetchInnerTubeVisitorData(): Promise<string> {
 async function tryInnerTubeRestPlayer(
   videoId: string,
   key: string,
+  parentSignal?: AbortSignal,
 ): Promise<{ cached: CachedAudioMeta | null; loginBlocked: boolean }> {
+  if (parentSignal?.aborted) return { cached: null, loginBlocked: false };
   const visitorData = await fetchInnerTubeVisitorData();
+  if (parentSignal?.aborted) return { cached: null, loginBlocked: false };
   const cookie = sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE);
   const poToken = sanitizeEnvVal(process.env.YT_PO_TOKEN);
   let loginBlocked = false;
@@ -2098,6 +2174,8 @@ async function tryInnerTubeRestPlayer(
   ];
 
   for (const c of clients) {
+    if (parentSignal?.aborted) break;
+    const { signal, cleanup } = linkAbortSignals(parentSignal, 2000);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -2129,9 +2207,10 @@ async function tryInnerTubeRestPlayer(
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(2000),
+        signal,
       });
-      if (!res.ok) continue;
+      cleanup();
+      if (!res.ok || parentSignal?.aborted) continue;
       const json = (await res.json()) as {
         playabilityStatus?: { status?: string };
         streamingData?: {
@@ -2151,7 +2230,13 @@ async function tryInnerTubeRestPlayer(
 
       const isMp4 = Boolean(preferred.mimeType?.includes('mp4'));
       if (!isMp4) {
-        const remuxed = await transcodeAudioUrlToM4a(key, preferred.url, `YouTube Music InnerTube (${c.name})`);
+        const remuxed = await transcodeAudioUrlToM4a(
+          key,
+          preferred.url,
+          `YouTube Music InnerTube (${c.name})`,
+          undefined,
+          parentSignal,
+        );
         if (remuxed) return { cached: remuxed, loginBlocked };
       } else {
         const cached = await downloadToCache(
@@ -2161,18 +2246,24 @@ async function tryInnerTubeRestPlayer(
           'audio/mp4',
           `YouTube Music InnerTube (${c.name})`,
           false,
+          undefined,
+          parentSignal,
         );
         if (cached) return { cached, loginBlocked };
       }
     } catch {
-      // try next InnerTube client
+      cleanup();
     }
   }
   return { cached: null, loginBlocked };
 }
 
-async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAudioMeta | null> {
-  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+async function tryYoutubeDirect(
+  videoId: string,
+  key: string,
+  parentSignal?: AbortSignal,
+): Promise<CachedAudioMeta | null> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || parentSignal?.aborted) return null;
 
   const hasAuthHints = Boolean(
     sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN),
@@ -2183,10 +2274,8 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
 
   let sawLoginBlock = false;
 
-  // When auth hints (cookies / PO token) are configured, try authenticated youtubei.js FIRST
-  // because it properly computes SAPISIDHASH for TV/MWEB/WEB clients instead of wasting time on unauthenticated REST.
   if (!hasAuthHints) {
-    const restResult = await tryInnerTubeRestPlayer(videoId, key);
+    const restResult = await tryInnerTubeRestPlayer(videoId, key, parentSignal);
     if (restResult.cached) {
       ytConsecutiveLoginBlocks = 0;
       ytDirectBlockedUntil = 0;
@@ -2197,24 +2286,26 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
     }
   }
 
-  // Invoke Innertube player when auth hints exist or REST wasn't explicitly login-blocked
+  if (parentSignal?.aborted) return null;
+
   if (!sawLoginBlock || hasAuthHints) {
     try {
       const yt = await Promise.race([
         getPlayerYt(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5500)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
       ]);
-      if (yt) {
+      if (yt && !parentSignal?.aborted) {
         const ytClients = hasAuthHints
-          ? (['TV', 'MWEB', 'WEB', 'ANDROID'] as const)
+          ? (['TV', 'MWEB', 'ANDROID'] as const)
           : (['ANDROID', 'ANDROID_VR'] as const);
         for (const client of ytClients) {
+          if (parentSignal?.aborted) break;
           try {
             const info = await Promise.race([
               yt.getBasicInfo(videoId, { client }),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3200)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
             ]);
-            if (!info) continue;
+            if (!info || parentSignal?.aborted) continue;
             if (info.playability_status?.status !== 'OK') {
               if (info.playability_status?.status === 'LOGIN_REQUIRED') sawLoginBlock = true;
               continue;
@@ -2234,7 +2325,7 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
             } else {
               url = preferred.url || '';
             }
-            if (url) {
+            if (url && !parentSignal?.aborted) {
               const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
               const dlHeaders: Record<string, string> =
                 client === 'TV'
@@ -2254,8 +2345,15 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
                     `YouTube Music Direct (${client})`,
                     false,
                     dlHeaders,
+                    parentSignal,
                   )
-                : await transcodeAudioUrlToM4a(key, url, `YouTube Music Direct (${client})`, dlHeaders);
+                : await transcodeAudioUrlToM4a(
+                    key,
+                    url,
+                    `YouTube Music Direct (${client})`,
+                    dlHeaders,
+                    parentSignal,
+                  );
               if (cached) {
                 ytConsecutiveLoginBlocks = 0;
                 ytDirectBlockedUntil = 0;
@@ -2272,8 +2370,10 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
     }
   }
 
+  if (parentSignal?.aborted) return null;
+
   if (hasAuthHints) {
-    const restResult = await tryInnerTubeRestPlayer(videoId, key);
+    const restResult = await tryInnerTubeRestPlayer(videoId, key, parentSignal);
     if (restResult.cached) {
       ytConsecutiveLoginBlocks = 0;
       ytDirectBlockedUntil = 0;
@@ -2290,8 +2390,9 @@ async function tryYoutubeDirect(videoId: string, key: string): Promise<CachedAud
     }
   }
 
-  // Fallback: yt-dlp CLI extractor when available on the host (skipped when IP is login-blocked)
-  const ytdlpCached = await tryYtDlpAudio(videoId, key);
+  if (parentSignal?.aborted) return null;
+
+  const ytdlpCached = await tryYtDlpAudio(videoId, key, parentSignal);
   if (ytdlpCached) {
     ytConsecutiveLoginBlocks = 0;
     ytDirectBlockedUntil = 0;
@@ -2306,9 +2407,11 @@ async function transcodeAudioUrlToM4a(
   url: string,
   provider: string,
   extraHeaders?: Record<string, string>,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   await ensureCacheDir();
-  if (!(await hasFfmpegBinary())) return null;
+  if (!(await hasFfmpegBinary()) || parentSignal?.aborted) return null;
   const filePath = path.join(CACHE_DIR, `${key}.m4a`);
   const tempPath = `${filePath}.tmp`;
   const args: string[] = ['-y', '-loglevel', 'error'];
@@ -2322,16 +2425,23 @@ async function transcodeAudioUrlToM4a(
 
   const ok = await new Promise<boolean>((resolve) => {
     const ff = spawn('ffmpeg', args);
+    const onAbort = () => {
+      ff.kill('SIGKILL');
+      resolve(false);
+    };
+    parentSignal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       ff.kill('SIGKILL');
       resolve(false);
-    }, 18000);
+    }, 15000);
     ff.on('close', (code) => {
       clearTimeout(timer);
-      resolve(code === 0);
+      parentSignal?.removeEventListener('abort', onAbort);
+      resolve(code === 0 && !parentSignal?.aborted);
     });
     ff.on('error', () => {
       clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onAbort);
       resolve(false);
     });
   });
@@ -2482,22 +2592,26 @@ async function tryJioSaavn(
   artist: string,
   durationSec: number,
   key: string,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   const cleanArtist = splitArtists(artist)[0] || artist;
   const q = `${normalizeText(title)} ${normalizeText(cleanArtist)}`.trim();
 
   // 1) Official JioSaavn search API with local DES-ECB URL decryption (no third-party 429 limits)
+  const { signal: s1, cleanup: c1 } = linkAbortSignals(parentSignal, 4500);
   try {
     const res = await fetch(
       `https://www.jiosaavn.com/api.php?__call=search.getResults&p=1&q=${encodeURIComponent(q)}&_format=json&_marker=0&ctx=web6dot0&n=8`,
       {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: s1,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
         },
       },
     );
-    if (res.ok) {
+    c1();
+    if (res.ok && !parentSignal?.aborted) {
       const json = (await res.json()) as {
         results?: Array<{
           song?: string;
@@ -2537,26 +2651,30 @@ async function tryJioSaavn(
           bestUrl = dl;
         }
       }
-      if (bestUrl && bestScore >= 1.5) {
-        const ok = await downloadToCache(key, bestUrl, 'm4a', 'audio/mp4', 'JioSaavn 320k', false);
+      if (bestUrl && bestScore >= 1.5 && !parentSignal?.aborted) {
+        const ok = await downloadToCache(key, bestUrl, 'm4a', 'audio/mp4', 'JioSaavn 320k', false, undefined, parentSignal);
         if (ok) return ok;
         const fallback160 = bestUrl.replace(/_320\.mp4(\?|$)/, '_160.mp4$1');
-        if (fallback160 !== bestUrl) {
-          const ok160 = await downloadToCache(key, fallback160, 'm4a', 'audio/mp4', 'JioSaavn 160k', false);
+        if (fallback160 !== bestUrl && !parentSignal?.aborted) {
+          const ok160 = await downloadToCache(key, fallback160, 'm4a', 'audio/mp4', 'JioSaavn 160k', false, undefined, parentSignal);
           if (ok160) return ok160;
         }
       }
     }
   } catch {
-    // fallback below
+    c1();
   }
 
+  if (parentSignal?.aborted) return null;
+
   // 2) Secondary JioSaavn mirror fallback
+  const { signal: s2, cleanup: c2 } = linkAbortSignals(parentSignal, 4500);
   try {
     const res = await fetch(`https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=8`, {
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: s2,
     });
-    if (!res.ok) return null;
+    c2();
+    if (!res.ok || parentSignal?.aborted) return null;
     const json = (await res.json()) as {
       data?: {
         results?: Array<{
@@ -2595,11 +2713,11 @@ async function tryJioSaavn(
       }
     }
 
-    if (bestUrl && bestScore >= 1.5) {
-      return await downloadToCache(key, bestUrl, 'm4a', 'audio/mp4', 'JioSaavn 320k', false);
+    if (bestUrl && bestScore >= 1.5 && !parentSignal?.aborted) {
+      return await downloadToCache(key, bestUrl, 'm4a', 'audio/mp4', 'JioSaavn 320k', false, undefined, parentSignal);
     }
   } catch {
-    // ignore
+    c2();
   }
   return null;
 }
@@ -2625,9 +2743,11 @@ async function trySoundCloud(
   artist: string,
   durationSec: number,
   key: string,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   let clientId = await getSoundCloudClientId();
-  if (!clientId) return null;
+  if (!clientId || parentSignal?.aborted) return null;
 
   const cleanArtist = splitArtists(artist)[0] || artist.trim();
   const cleanTitle = stripBracketsForSearch(title) || title.trim();
@@ -2638,11 +2758,14 @@ async function trySoundCloud(
 
   const allCandidates: ScTrack[] = [];
   for (const q of queries) {
+    if (parentSignal?.aborted) return null;
+    const { signal: sq, cleanup: cq } = linkAbortSignals(parentSignal, 4500);
     try {
       const r = await fetch(
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${clientId}&limit=15`,
-        { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${clientId}&limit=12`,
+        { signal: sq },
       );
+      cq();
       if (r.status === 401 || r.status === 403) {
         const refreshed = await getSoundCloudClientId(true);
         if (refreshed) clientId = refreshed;
@@ -2653,9 +2776,9 @@ async function trySoundCloud(
       for (const item of data.collection || []) {
         allCandidates.push(item);
       }
-      if (allCandidates.length >= 15) break;
+      if (allCandidates.length > 0) break;
     } catch {
-      // ignore
+      cq();
     }
   }
 
@@ -2750,17 +2873,21 @@ async function trySoundCloud(
     .filter((x): x is NonNullable<typeof x> => Boolean(x))
     .sort((a, b) => b.score - a.score);
 
-  for (const cand of scored.slice(0, 6)) {
+  for (const cand of scored.slice(0, 3)) {
+    if (parentSignal?.aborted) return null;
     const authParam = cand.track.track_authorization
       ? `&track_authorization=${encodeURIComponent(cand.track.track_authorization)}`
       : '';
     for (const tr of cand.usableTranscodings) {
+      if (parentSignal?.aborted) return null;
+      const { signal: stSig, cleanup: stCleanup } = linkAbortSignals(parentSignal, 3500);
       try {
         const sep = tr.url!.includes('?') ? '&' : '?';
         const streamMeta = (await fetch(`${tr.url}${sep}client_id=${clientId}${authParam}`, {
-          signal: AbortSignal.timeout(5000),
+          signal: stSig,
         }).then((r) => r.json())) as { url?: string };
-        if (!streamMeta?.url) continue;
+        stCleanup();
+        if (!streamMeta?.url || parentSignal?.aborted) continue;
 
         if (tr.format?.protocol === 'progressive') {
           const ok = await downloadToCache(
@@ -2770,16 +2897,18 @@ async function trySoundCloud(
             'audio/mpeg',
             'SoundCloud Full',
             false,
+            undefined,
+            parentSignal,
           );
           if (ok) return ok;
         } else {
           const mime = tr.format?.mime_type?.toLowerCase() || '';
           const isMpeg = mime.includes('audio/mpeg') && !mime.includes('mpegurl');
-          const ok = await remuxHlsToCache(key, streamMeta.url, isMpeg, 'SoundCloud Full');
+          const ok = await remuxHlsToCache(key, streamMeta.url, isMpeg, 'SoundCloud Full', parentSignal);
           if (ok) return ok;
         }
       } catch {
-        // try next transcoding/candidate
+        stCleanup();
       }
     }
   }
@@ -2792,18 +2921,22 @@ async function tryAudius(
   artist: string,
   durationSec: number,
   key: string,
+  parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
+  if (parentSignal?.aborted) return null;
   const cleanArtist = splitArtists(artist)[0] || artist.trim();
   const cleanTitle = stripBracketsForSearch(title) || title.trim();
   const q = `${cleanArtist} ${cleanTitle}`.trim();
   if (!q) return null;
 
+  const { signal: audSig, cleanup: audCleanup } = linkAbortSignals(parentSignal, 4500);
   try {
     const r = await fetch(
       `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=BYMONTA`,
-      { signal: AbortSignal.timeout(5500) },
+      { signal: audSig },
     );
-    if (!r.ok) return null;
+    audCleanup();
+    if (!r.ok || parentSignal?.aborted) return null;
     const json = (await r.json()) as {
       data?: Array<{
         id?: string;
@@ -2838,7 +2971,7 @@ async function tryAudius(
       }
     }
 
-    if (!bestId || bestScore < 2.2) return null;
+    if (!bestId || bestScore < 2.2 || parentSignal?.aborted) return null;
     return await downloadToCache(
       key,
       `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(bestId)}/stream?app_name=BYMONTA`,
@@ -2846,8 +2979,11 @@ async function tryAudius(
       'audio/mpeg',
       'Audius Full',
       false,
+      undefined,
+      parentSignal,
     );
   } catch {
+    audCleanup();
     return null;
   }
 }
@@ -3111,30 +3247,98 @@ export async function resolveTrackAudio(params: {
   if (inflight) return inflight;
 
   const work = (async (): Promise<CachedAudioMeta | null> => {
+    const raceAbort = new AbortController();
+    const candidatesProduced: CachedAudioMeta[] = [];
     try {
       const targetVid = await resolveYouTubeVideoId(params);
       const hasMeta = Boolean(params.title && params.artist);
-      const [ytRes, scRes, jioRes, audRes] = await Promise.all([
-        isValidVideoId(targetVid)
-          ? tryYoutubeDirect(targetVid, hasMeta ? `${key}_yt` : key).catch(() => null)
-          : Promise.resolve(null),
-        hasMeta
-          ? trySoundCloud(params.title, params.artist, params.durationSec, `${key}_sc`).catch(() => null)
-          : Promise.resolve(null),
-        hasMeta
-          ? tryJioSaavn(params.title, params.artist, params.durationSec, `${key}_jio`).catch(() => null)
-          : Promise.resolve(null),
-        hasMeta
-          ? tryAudius(params.title, params.artist, params.durationSec, `${key}_aud`).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+
+      const winner = await new Promise<CachedAudioMeta | null>((resolveWinner) => {
+        let settledCount = 0;
+        let resolved = false;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        let ytSettled = !isValidVideoId(targetVid);
+        let ytResult: CachedAudioMeta | null = null;
+        let firstFallback: CachedAudioMeta | null = null;
+
+        const finish = (chosen: CachedAudioMeta | null) => {
+          if (resolved) return;
+          resolved = true;
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          raceAbort.abort();
+          resolveWinner(chosen);
+        };
+
+        const checkAllSettled = () => {
+          if (settledCount >= tasks.length) {
+            finish(ytResult || firstFallback);
+          }
+        };
+
+        const ytTask = isValidVideoId(targetVid)
+          ? tryYoutubeDirect(targetVid, hasMeta ? `${key}_yt` : key, raceAbort.signal)
+              .catch(() => null)
+              .then((res) => {
+                ytSettled = true;
+                settledCount++;
+                if (res) {
+                  candidatesProduced.push(res);
+                  ytResult = res;
+                  finish(res);
+                  return;
+                }
+                if (firstFallback) {
+                  finish(firstFallback);
+                  return;
+                }
+                checkAllSettled();
+              })
+          : null;
+
+        const runFallback = (promise: Promise<CachedAudioMeta | null>) =>
+          promise
+            .catch(() => null)
+            .then((res) => {
+              settledCount++;
+              if (res) {
+                candidatesProduced.push(res);
+                if (!firstFallback) firstFallback = res;
+                if (ytSettled) {
+                  finish(ytResult || firstFallback);
+                  return;
+                }
+                if (!graceTimer && !resolved) {
+                  graceTimer = setTimeout(() => {
+                    graceTimer = null;
+                    finish(ytResult || firstFallback);
+                  }, 350);
+                }
+              } else {
+                checkAllSettled();
+              }
+            });
+
+        const tasks: Promise<void>[] = [];
+        if (ytTask) tasks.push(ytTask);
+        if (hasMeta) {
+          tasks.push(runFallback(tryJioSaavn(params.title, params.artist, params.durationSec, `${key}_jio`, raceAbort.signal)));
+          tasks.push(runFallback(trySoundCloud(params.title, params.artist, params.durationSec, `${key}_sc`, raceAbort.signal)));
+          tasks.push(runFallback(tryAudius(params.title, params.artist, params.durationSec, `${key}_aud`, raceAbort.signal)));
+        }
+
+        if (tasks.length === 0) {
+          finish(null);
+        }
+      });
 
       let res: CachedAudioMeta | null = null;
-      const winner = ytRes || jioRes || scRes || audRes;
       if (winner) {
         // Promote winner under canonical cache key and clean up secondary files
-        for (const extra of [ytRes, jioRes, scRes, audRes]) {
-          if (extra && extra !== winner && extra.filePath !== winner.filePath) {
+        for (const extra of candidatesProduced) {
+          if (extra !== winner && extra.filePath !== winner.filePath) {
             memoryCacheIndex.delete(extra.key);
             void fsp.unlink(extra.filePath).catch(() => {});
           }
@@ -3161,6 +3365,7 @@ export async function resolveTrackAudio(params: {
       }
       return res;
     } finally {
+      raceAbort.abort();
       inFlightResolves.delete(key);
     }
   })();
