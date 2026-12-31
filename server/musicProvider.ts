@@ -60,6 +60,7 @@ const FETCH_TIMEOUT_MS = 10000;
 
 let ytClientPromise: Promise<Innertube> | null = null;
 let scClientIdCache: { id: string; fetchedAt: number } | null = null;
+let scClientIdPromise: Promise<string | null> | null = null;
 
 const memoryCacheIndex = new Map<string, CachedAudioMeta>();
 const inFlightResolves = new Map<string, Promise<CachedAudioMeta | null>>();
@@ -1677,24 +1678,53 @@ export async function getSoundCloudClientId(forceRefresh = false): Promise<strin
   if (!forceRefresh && scClientIdCache && Date.now() - scClientIdCache.fetchedAt < 6 * 3600 * 1000) {
     return scClientIdCache.id;
   }
-  try {
-    const html = await fetch('https://soundcloud.com', {
-      signal: AbortSignal.timeout(5000),
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
-    }).then((r) => r.text());
-    const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map((m) => m[0]);
-    for (const url of scriptUrls.slice(-5)) {
-      const js = await fetch(url, { signal: AbortSignal.timeout(5000) }).then((r) => r.text());
-      const m = js.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
-      if (m) {
-        scClientIdCache = { id: m[1], fetchedAt: Date.now() };
-        return m[1];
-      }
-    }
-  } catch {
-    // ignore
+  if (!forceRefresh && scClientIdPromise) {
+    return scClientIdPromise;
   }
-  return scClientIdCache?.id || null;
+
+  const job = (async (): Promise<string | null> => {
+    const assetAbort = new AbortController();
+    const timer = setTimeout(() => assetAbort.abort(), 5500);
+    try {
+      const html = await fetch('https://soundcloud.com', {
+        signal: assetAbort.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        },
+      }).then((r) => r.text());
+      const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)]
+        .map((m) => m[0])
+        .slice(-4);
+      if (scriptUrls.length > 0) {
+        const foundId = await Promise.any(
+          scriptUrls.map(async (url) => {
+            const js = await fetch(url, { signal: assetAbort.signal }).then((r) => r.text());
+            const m = js.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
+            if (!m) throw new Error('no client_id');
+            return m[1];
+          }),
+        );
+        assetAbort.abort();
+        scClientIdCache = { id: foundId, fetchedAt: Date.now() };
+        return foundId;
+      }
+    } catch {
+      // ignore
+    } finally {
+      clearTimeout(timer);
+      assetAbort.abort();
+    }
+    return scClientIdCache?.id || null;
+  })();
+
+  if (!forceRefresh) {
+    scClientIdPromise = job.finally(() => {
+      if (scClientIdPromise === job) scClientIdPromise = null;
+    });
+    return scClientIdPromise;
+  }
+  return job;
 }
 
 async function pruneCacheIfNeeded(): Promise<void> {
@@ -1961,7 +1991,7 @@ let ytConsecutiveLoginBlocks = 0;
 let ytDlpBinaryCache: string | null | undefined = undefined;
 let visitorDataCache: { value: string; at: number } | null = null;
 const failedAudioCache = new Map<string, number>();
-const FAILED_AUDIO_TTL_MS = 3 * 60 * 1000;
+const FAILED_AUDIO_TTL_MS = 20 * 1000;
 
 export async function getPlayerYt(forceFresh = false): Promise<Innertube> {
   const stale = Date.now() - ytPlayerClientCreatedAt > 15 * 60 * 1000;
@@ -2264,142 +2294,150 @@ async function tryYoutubeDirect(
   parentSignal?: AbortSignal,
 ): Promise<CachedAudioMeta | null> {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || parentSignal?.aborted) return null;
+  if (Date.now() < ytDirectBlockedUntil) {
+    return null;
+  }
 
   const hasAuthHints = Boolean(
     sanitizeEnvVal(process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN),
   );
-  if (!hasAuthHints && Date.now() < ytDirectBlockedUntil) {
-    return null;
-  }
-
+  const { signal: ytSignal, cleanup: ytCleanup } = linkAbortSignals(parentSignal, 4600);
   let sawLoginBlock = false;
 
-  if (!hasAuthHints) {
-    const restResult = await tryInnerTubeRestPlayer(videoId, key, parentSignal);
-    if (restResult.cached) {
-      ytConsecutiveLoginBlocks = 0;
-      ytDirectBlockedUntil = 0;
-      return restResult.cached;
+  try {
+    if (!hasAuthHints) {
+      const restResult = await tryInnerTubeRestPlayer(videoId, key, ytSignal);
+      if (restResult.cached) {
+        ytConsecutiveLoginBlocks = 0;
+        ytDirectBlockedUntil = 0;
+        return restResult.cached;
+      }
+      if (restResult.loginBlocked) {
+        sawLoginBlock = true;
+      }
     }
-    if (restResult.loginBlocked) {
-      sawLoginBlock = true;
-    }
-  }
 
-  if (parentSignal?.aborted) return null;
+    if (ytSignal.aborted) return null;
 
-  if (!sawLoginBlock || hasAuthHints) {
-    try {
-      const yt = await Promise.race([
-        getPlayerYt(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-      ]);
-      if (yt && !parentSignal?.aborted) {
-        const ytClients = hasAuthHints
-          ? (['TV', 'MWEB', 'ANDROID'] as const)
-          : (['ANDROID', 'ANDROID_VR'] as const);
-        for (const client of ytClients) {
-          if (parentSignal?.aborted) break;
-          try {
-            const info = await Promise.race([
-              yt.getBasicInfo(videoId, { client }),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
-            ]);
-            if (!info || parentSignal?.aborted) continue;
-            if (info.playability_status?.status !== 'OK') {
-              if (info.playability_status?.status === 'LOGIN_REQUIRED') sawLoginBlock = true;
-              continue;
-            }
-            const fmts = (info.streaming_data?.adaptive_formats || [])
-              .filter((f) => f.has_audio && !f.has_video)
-              .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-            if (fmts.length === 0) continue;
-            const preferred = fmts.find((f) => f.mime_type?.includes('mp4')) || fmts[0];
-            let url = '';
-            if (yt.session.player) {
-              try {
-                url = await preferred.decipher(yt.session.player);
-              } catch {
+    if (!sawLoginBlock || hasAuthHints) {
+      try {
+        const yt = await Promise.race([
+          getPlayerYt(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2800)),
+        ]);
+        if (yt && !ytSignal.aborted) {
+          const ytClients = hasAuthHints
+            ? (['TV', 'ANDROID'] as const)
+            : (['ANDROID', 'ANDROID_VR'] as const);
+          for (const client of ytClients) {
+            if (ytSignal.aborted) break;
+            try {
+              const info = await Promise.race([
+                yt.getBasicInfo(videoId, { client }),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+              ]);
+              if (!info || ytSignal.aborted) continue;
+              if (info.playability_status?.status !== 'OK') {
+                if (info.playability_status?.status === 'LOGIN_REQUIRED') sawLoginBlock = true;
+                continue;
+              }
+              const fmts = (info.streaming_data?.adaptive_formats || [])
+                .filter((f) => f.has_audio && !f.has_video)
+                .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+              if (fmts.length === 0) continue;
+              const preferred = fmts.find((f) => f.mime_type?.includes('mp4')) || fmts[0];
+              let url = '';
+              if (yt.session.player) {
+                try {
+                  url = await preferred.decipher(yt.session.player);
+                } catch {
+                  url = preferred.url || '';
+                }
+              } else {
                 url = preferred.url || '';
               }
-            } else {
-              url = preferred.url || '';
-            }
-            if (url && !parentSignal?.aborted) {
-              const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
-              const dlHeaders: Record<string, string> =
-                client === 'TV'
-                  ? { 'User-Agent': Constants.CLIENTS.TV.USER_AGENT }
-                  : client === 'ANDROID'
-                    ? { 'User-Agent': Constants.CLIENTS.ANDROID.USER_AGENT }
-                    : {
-                        Origin: 'https://www.youtube.com',
-                        Referer: 'https://www.youtube.com/',
-                      };
-              const cached = isMp4
-                ? await downloadToCache(
-                    key,
-                    url,
-                    'm4a',
-                    'audio/mp4',
-                    `YouTube Music Direct (${client})`,
-                    false,
-                    dlHeaders,
-                    parentSignal,
-                  )
-                : await transcodeAudioUrlToM4a(
-                    key,
-                    url,
-                    `YouTube Music Direct (${client})`,
-                    dlHeaders,
-                    parentSignal,
-                  );
-              if (cached) {
-                ytConsecutiveLoginBlocks = 0;
-                ytDirectBlockedUntil = 0;
-                return cached;
+              if (url && !ytSignal.aborted) {
+                const isMp4 = Boolean(preferred.mime_type?.includes('mp4'));
+                const dlHeaders: Record<string, string> =
+                  client === 'TV'
+                    ? { 'User-Agent': Constants.CLIENTS.TV.USER_AGENT }
+                    : client === 'ANDROID'
+                      ? { 'User-Agent': Constants.CLIENTS.ANDROID.USER_AGENT }
+                      : {
+                          Origin: 'https://www.youtube.com',
+                          Referer: 'https://www.youtube.com/',
+                        };
+                const cached = isMp4
+                  ? await downloadToCache(
+                      key,
+                      url,
+                      'm4a',
+                      'audio/mp4',
+                      `YouTube Music Direct (${client})`,
+                      false,
+                      dlHeaders,
+                      parentSignal,
+                    )
+                  : await transcodeAudioUrlToM4a(
+                      key,
+                      url,
+                      `YouTube Music Direct (${client})`,
+                      dlHeaders,
+                      parentSignal,
+                    );
+                if (cached) {
+                  ytConsecutiveLoginBlocks = 0;
+                  ytDirectBlockedUntil = 0;
+                  return cached;
+                }
               }
+            } catch {
+              // try next client
             }
-          } catch {
-            // try next client
           }
         }
+      } catch {
+        ytPlayerClientPromise = null;
       }
-    } catch {
-      ytPlayerClientPromise = null;
     }
-  }
 
-  if (parentSignal?.aborted) return null;
+    if (ytSignal.aborted) return null;
 
-  if (hasAuthHints) {
-    const restResult = await tryInnerTubeRestPlayer(videoId, key, parentSignal);
-    if (restResult.cached) {
+    if (hasAuthHints && !sawLoginBlock) {
+      const restResult = await tryInnerTubeRestPlayer(videoId, key, ytSignal);
+      if (restResult.cached) {
+        ytConsecutiveLoginBlocks = 0;
+        ytDirectBlockedUntil = 0;
+        return restResult.cached;
+      }
+      if (restResult.loginBlocked) {
+        sawLoginBlock = true;
+      }
+    }
+
+    if (sawLoginBlock) {
+      ytConsecutiveLoginBlocks += 1;
+      const cooldownMs = hasAuthHints ? 3 * 60 * 1000 : 30 * 60 * 1000;
+      if (ytConsecutiveLoginBlocks >= (hasAuthHints ? 2 : 1)) {
+        ytDirectBlockedUntil = Date.now() + cooldownMs;
+        if (!hasAuthHints) ytPlayerClientPromise = null;
+        return null;
+      }
+    }
+
+    if (ytSignal.aborted) return null;
+
+    const ytdlpCached = await tryYtDlpAudio(videoId, key, ytSignal);
+    if (ytdlpCached) {
       ytConsecutiveLoginBlocks = 0;
       ytDirectBlockedUntil = 0;
-      return restResult.cached;
+      return ytdlpCached;
     }
+
+    return null;
+  } finally {
+    ytCleanup();
   }
-
-  if (sawLoginBlock && !hasAuthHints) {
-    ytConsecutiveLoginBlocks += 1;
-    if (ytConsecutiveLoginBlocks >= 1) {
-      ytDirectBlockedUntil = Date.now() + 30 * 60 * 1000;
-      ytPlayerClientPromise = null;
-      return null;
-    }
-  }
-
-  if (parentSignal?.aborted) return null;
-
-  const ytdlpCached = await tryYtDlpAudio(videoId, key, parentSignal);
-  if (ytdlpCached) {
-    ytConsecutiveLoginBlocks = 0;
-    ytDirectBlockedUntil = 0;
-    return ytdlpCached;
-  }
-
-  return null;
 }
 
 async function transcodeAudioUrlToM4a(

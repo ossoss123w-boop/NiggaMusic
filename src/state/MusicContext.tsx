@@ -779,7 +779,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     if (settings.localOnlyMode || activeTab === 'search') return;
-    const delay = lastTasteSigRef.current ? 1100 : 350;
+    const delay = lastTasteSigRef.current ? 1100 : 1200;
     const timer = window.setTimeout(() => {
       refreshPersonalizedFeed(false);
     }, delay);

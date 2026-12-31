@@ -550,7 +550,9 @@ async function startServer() {
     void getYt().catch(() => {});
     void getSoundCloudClientId().catch(() => {});
     if (process.env.YTM_COOKIE || process.env.YT_COOKIE || process.env.YT_PO_TOKEN) {
-      void getPlayerYt().catch(() => {});
+      setTimeout(() => {
+        void getPlayerYt().catch(() => {});
+      }, 2200);
     }
   });
 }
